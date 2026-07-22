@@ -257,10 +257,10 @@ CYCLES_V2_LIGHT_PROFILES = {
     },
 }
 PERFECT_RENDER_MODE = "PERFECT"
-# The single opinionated candidate is based on the exact low-energy Beauty rig
-# the artist preferred, with a slightly tighter key and less fill to reveal
-# contours. Unlike the V2 profiles it intentionally preserves the exported
-# studio positions, colors, and softbox character.
+# The final recommended portrait profile is based on the exact low-energy
+# Beauty rig the artist preferred, with a slightly tighter key and less fill
+# to reveal contours. Unlike the V2 profiles it intentionally preserves the
+# exported studio positions, colors, and softbox character.
 PERFECT_LIGHT_PROFILE = {
     "key": {
         "energy": 0.45,
@@ -3689,7 +3689,7 @@ def _apply_render_quality(context, mode, *, switch_viewport=True):
         scene["xivblend_cycles_device"] = device
         count = _set_viewport_mode(mode) if switch_viewport else 0
         message = (
-            "Perfect Lab: sharp 512-sample Cycles portrait, smooth contours, "
+            "Perfect Final: sharp 512-sample Cycles portrait, smooth contours, "
             f"authored materials • {device}"
         )
     elif mode in V2_RENDER_MODES:
@@ -4213,7 +4213,7 @@ class XIVBLEND_PT_render_studio(Panel):
             "DETAIL_V2": "V2 Lab • real normals, folds and roughness through raking light",
             "MOOD_V2": "V2 Lab • photographic contrast without crushed shadow",
             PERFECT_RENDER_MODE: (
-                "Perfect Lab • maximum clean detail with smooth anti-aliased contours"
+                "Recommended final • clean detail with smooth anti-aliased contours"
             ),
         }
         quality.label(text=descriptions.get(scene.xivblend_render_quality, ""), icon="INFO")
@@ -4479,8 +4479,8 @@ def register():
             ),
             (
                 PERFECT_RENDER_MODE,
-                "Perfect Lab",
-                "One high-quality Cycles candidate: crisp real detail, smooth contours, and authored materials",
+                "Perfect Final",
+                "Recommended high-quality Cycles portrait: crisp real detail, smooth contours, and authored materials",
                 "SOLO_ON",
                 8,
             ),

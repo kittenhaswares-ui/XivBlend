@@ -354,6 +354,19 @@ def main() -> None:
     try:
         scene = bpy.context.scene
         require(not restricted_accesses, f"register inspected bpy.data: {restricted_accesses}")
+        render_items = bpy.types.Scene.bl_rna.properties[
+            "xivblend_render_quality"
+        ].enum_items
+        perfect_item = next(
+            item
+            for item in render_items
+            if item.identifier == addon.PERFECT_RENDER_MODE
+        )
+        require(
+            perfect_item.name == "Perfect Final"
+            and "Recommended" in perfect_item.description,
+            "the finalized Perfect preset is not clearly identified in the UI",
+        )
         require(
             scene.view_layers[0].material_override is legacy,
             "legacy file migration ran during restricted registration",
