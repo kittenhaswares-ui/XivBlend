@@ -256,9 +256,58 @@ CYCLES_V2_LIGHT_PROFILES = {
         },
     },
 }
+PERFECT_RENDER_MODE = "PERFECT"
+# The single opinionated candidate is based on the exact low-energy Beauty rig
+# the artist preferred, with a slightly tighter key and less fill to reveal
+# contours. Unlike the V2 profiles it intentionally preserves the exported
+# studio positions, colors, and softbox character.
+PERFECT_LIGHT_PROFILE = {
+    "key": {
+        "energy": 0.45,
+        "size": 0.82,
+        "size_y": 0.82,
+        "spread": 1.0,
+        "use_shadow": True,
+    },
+    "fill": {
+        "energy": 0.246,
+        "size": 1.0,
+        "size_y": 1.0,
+        "spread": 1.0,
+        "use_shadow": False,
+    },
+    "rim": {
+        "energy": 0.50,
+        "size": 1.0,
+        "size_y": 1.0,
+        "spread": 1.0,
+        "use_shadow": False,
+    },
+}
+PERFECT_WORLD_STRENGTH_SCALE = 0.20
+PERFECT_EXPOSURE = -0.40
+PERFECT_CYCLES_SETTINGS = {
+    "samples": 512,
+    "preview_samples": 32,
+    "use_adaptive_sampling": True,
+    "adaptive_threshold": 0.005,
+    "adaptive_min_samples": 64,
+    "use_denoising": True,
+    "denoiser": "OPENIMAGEDENOISE",
+    "denoising_input_passes": "RGB_ALBEDO_NORMAL",
+    "denoising_prefilter": "ACCURATE",
+    "denoising_quality": "HIGH",
+    "pixel_filter_type": "BLACKMAN_HARRIS",
+    "filter_width": 1.0,
+    "light_sampling_threshold": 0.0,
+}
+PERFECT_CYCLES_BASELINE_PREFIX = "xivblend_perfect_cycles_baseline_"
+PERFECT_CYCLES_ACTIVE_PROPERTY = "xivblend_perfect_cycles_active"
 LEGACY_FINAL_RENDER_MODES = frozenset({"BEAUTY", "DRAMATIC", "MOOD"})
 V2_RENDER_MODES = frozenset(CYCLES_V2_LIGHT_PROFILES)
-CYCLES_RENDER_MODES = LEGACY_FINAL_RENDER_MODES | V2_RENDER_MODES
+CYCLES_RENDER_MODES = (
+    LEGACY_FINAL_RENDER_MODES | V2_RENDER_MODES | {PERFECT_RENDER_MODE}
+)
 FACE_SKIN_BASELINE_SSS_PROPERTY = "xivblend_face_skin_beauty_sss_weight"
 FACE_SKIN_PROFILE_ACTIVE_PROPERTY = "xivblend_face_skin_profile_active"
 FACE_SKIN_NODE_PROPERTY = "xivblend_face_skin_principled_node"
@@ -3226,6 +3275,8 @@ def _aim_light(light, target):
 
 
 def _render_exposure(mode):
+    if mode == PERFECT_RENDER_MODE:
+        return PERFECT_EXPOSURE
     v2_profile = CYCLES_V2_LIGHT_PROFILES.get(mode)
     if v2_profile is not None:
         return v2_profile["exposure"]
@@ -3286,6 +3337,7 @@ def _managed_world_background(scene):
 
 
 def _apply_studio_light_profile(scene, mode):
+    perfect = mode == PERFECT_RENDER_MODE
     dramatic = mode == "DRAMATIC"
     mood = mode == "MOOD"
     v2_profile = CYCLES_V2_LIGHT_PROFILES.get(mode)
@@ -3300,7 +3352,17 @@ def _apply_studio_light_profile(scene, mode):
         baselines[light] = baseline
         _restore_beauty_light(light, baseline)
 
-    if dramatic:
+    if perfect:
+        for light, baseline in baselines.items():
+            profile = PERFECT_LIGHT_PROFILE[_studio_light_role(light)]
+            for attribute in BEAUTY_LIGHT_PROPERTIES:
+                _set_if_present(
+                    light.data,
+                    attribute,
+                    baseline[attribute] * profile[attribute],
+                )
+            light.data.use_shadow = profile["use_shadow"]
+    elif dramatic:
         for light, baseline in baselines.items():
             factors = DRAMATIC_LIGHT_PROFILE[_studio_light_role(light)]
             for attribute in BEAUTY_LIGHT_PROPERTIES:
@@ -3342,7 +3404,9 @@ def _apply_studio_light_profile(scene, mode):
             world[BEAUTY_WORLD_STRENGTH_PROPERTY] = current
         baseline = _stored_float(world, BEAUTY_WORLD_STRENGTH_PROPERTY, current)
         strength = baseline
-        if dramatic:
+        if perfect:
+            strength *= PERFECT_WORLD_STRENGTH_SCALE
+        elif dramatic:
             strength *= DRAMATIC_WORLD_STRENGTH_SCALE
         elif mood:
             strength = MOOD_WORLD_STRENGTH
@@ -3550,12 +3614,45 @@ def _configure_cycles(scene):
     return _cycles_device(scene)
 
 
+def _capture_perfect_cycles_baseline(scene):
+    """Remember every Cycles option Perfect changes so older modes cannot drift."""
+    if bool(scene.get(PERFECT_CYCLES_ACTIVE_PROPERTY, False)):
+        return
+    cycles = scene.cycles
+    for attribute in PERFECT_CYCLES_SETTINGS:
+        if hasattr(cycles, attribute):
+            scene[f"{PERFECT_CYCLES_BASELINE_PREFIX}{attribute}"] = getattr(
+                cycles, attribute
+            )
+    scene[PERFECT_CYCLES_ACTIVE_PROPERTY] = True
+
+
+def _restore_perfect_cycles_baseline(scene):
+    if not bool(scene.get(PERFECT_CYCLES_ACTIVE_PROPERTY, False)):
+        return
+    cycles = scene.cycles
+    for attribute in PERFECT_CYCLES_SETTINGS:
+        property_name = f"{PERFECT_CYCLES_BASELINE_PREFIX}{attribute}"
+        if property_name in scene:
+            _set_if_present(cycles, attribute, scene[property_name])
+    scene[PERFECT_CYCLES_ACTIVE_PROPERTY] = False
+
+
+def _configure_perfect_cycles(scene):
+    for attribute, value in PERFECT_CYCLES_SETTINGS.items():
+        _set_if_present(scene.cycles, attribute, value)
+
+
 def _apply_render_quality(context, mode, *, switch_viewport=True):
     scene = context.scene
     _clear_legacy_preview_overrides()
+    if mode == PERFECT_RENDER_MODE:
+        _capture_perfect_cycles_baseline(scene)
+    else:
+        _restore_perfect_cycles_baseline(scene)
     # On pre-baseline exports, Eevee/Cycles setup can alter light shadow flags.
-    # Snapshot the authored setup first so every old and V2 mode remains fully
-    # reversible even when V2 is the first button the artist presses.
+    # Snapshot the authored setup first so every old and Lab mode remains fully
+    # reversible even when a Lab button is the first control the artist uses.
     _capture_studio_light_baselines(scene)
     if mode == "ANIMATE":
         _configure_eevee(scene)
@@ -3585,6 +3682,16 @@ def _apply_render_quality(context, mode, *, switch_viewport=True):
         scene["xivblend_cycles_device"] = device
         count = _set_viewport_mode("MOOD") if switch_viewport else 0
         message = f"Mood Portrait: raking side key, deep shadow, cool edge • {device}"
+    elif mode == PERFECT_RENDER_MODE:
+        device = _configure_cycles(scene)
+        _configure_perfect_cycles(scene)
+        _apply_studio_light_profile(scene, mode)
+        scene["xivblend_cycles_device"] = device
+        count = _set_viewport_mode(mode) if switch_viewport else 0
+        message = (
+            "Perfect Lab: sharp 512-sample Cycles portrait, smooth contours, "
+            f"authored materials • {device}"
+        )
     elif mode in V2_RENDER_MODES:
         device = _configure_cycles(scene)
         _apply_studio_light_profile(scene, mode)
@@ -3603,7 +3710,7 @@ def _apply_render_quality(context, mode, *, switch_viewport=True):
     # scene; Preview/Animate still perform the historical global cleanup.
     if mode in LEGACY_FINAL_RENDER_MODES:
         _apply_face_skin_profile(scene, True)
-    elif mode in V2_RENDER_MODES:
+    elif mode in V2_RENDER_MODES or mode == PERFECT_RENDER_MODE:
         _apply_face_skin_profile(scene, False, restore_all=False)
     else:
         _apply_face_skin_profile(scene, False)
@@ -4093,6 +4200,9 @@ class XIVBLEND_PT_render_studio(Panel):
         v2_row.prop_enum(scene, "xivblend_render_quality", "BEAUTY_V2")
         v2_row.prop_enum(scene, "xivblend_render_quality", "DETAIL_V2")
         v2_row.prop_enum(scene, "xivblend_render_quality", "MOOD_V2")
+        perfect_row = quality.row()
+        perfect_row.scale_y = 1.25
+        perfect_row.prop_enum(scene, "xivblend_render_quality", PERFECT_RENDER_MODE)
         descriptions = {
             "ANIMATE": "Solid viewport • fastest posing • no shader changes",
             "PREVIEW": "Eevee • real materials • quick preview",
@@ -4102,6 +4212,9 @@ class XIVBLEND_PT_render_studio(Panel):
             "BEAUTY_V2": "V2 Lab • Eevee clarity with cleaner Cycles light",
             "DETAIL_V2": "V2 Lab • real normals, folds and roughness through raking light",
             "MOOD_V2": "V2 Lab • photographic contrast without crushed shadow",
+            PERFECT_RENDER_MODE: (
+                "Perfect Lab • maximum clean detail with smooth anti-aliased contours"
+            ),
         }
         quality.label(text=descriptions.get(scene.xivblend_render_quality, ""), icon="INFO")
 
@@ -4364,6 +4477,13 @@ def register():
                 "LIGHT_SPOT",
                 7,
             ),
+            (
+                PERFECT_RENDER_MODE,
+                "Perfect Lab",
+                "One high-quality Cycles candidate: crisp real detail, smooth contours, and authored materials",
+                "SOLO_ON",
+                8,
+            ),
         ),
         default="PREVIEW",
         update=_update_render_quality,
@@ -4426,6 +4546,8 @@ def unregister():
         scene = bpy.context.scene
         if scene is not None:
             _apply_face_skin_profile(scene, False)
+        for candidate in bpy.data.scenes:
+            _restore_perfect_cycles_baseline(candidate)
     except Exception:
         pass
     for target_name in list(_runtime_sessions):

@@ -252,6 +252,44 @@ def verify_v2_profile(addon, scene, lights, mode, center, scale) -> None:
     )
 
 
+def verify_perfect_profile(addon, scene, lights, beauty_values) -> None:
+    for role, baseline in beauty_values.items():
+        light = lights[role]
+        profile = addon.PERFECT_LIGHT_PROFILE[role]
+        expected = tuple(
+            baseline[index] * profile[attribute]
+            for index, attribute in enumerate(("energy", "size", "size_y", "spread"))
+        )
+        actual = (light.data.energy, light.data.size, light.data.size_y, light.data.spread)
+        require(
+            all(close(value, wanted) for value, wanted in zip(actual, expected)),
+            f"Perfect Lab configured the {role} softbox incorrectly",
+        )
+        require(
+            bool(light.data.use_shadow) == bool(profile["use_shadow"]),
+            f"Perfect Lab configured the {role} shadow incorrectly",
+        )
+    require(
+        close(
+            scene.world.node_tree.nodes["Background"].inputs["Strength"].default_value,
+            0.045 * addon.PERFECT_WORLD_STRENGTH_SCALE,
+        ),
+        "Perfect Lab world fill changed",
+    )
+    require(
+        close(scene.view_settings.exposure, addon.PERFECT_EXPOSURE),
+        "Perfect Lab exposure changed",
+    )
+    for attribute, expected in addon.PERFECT_CYCLES_SETTINGS.items():
+        if not hasattr(scene.cycles, attribute):
+            continue
+        actual = getattr(scene.cycles, attribute)
+        if isinstance(expected, float):
+            require(close(actual, expected), f"Perfect Lab changed Cycles {attribute}")
+        else:
+            require(actual == expected, f"Perfect Lab changed Cycles {attribute}")
+
+
 class _RestrictedData:
     """Fail loudly if add-on registration tries to inspect the open file."""
 
@@ -311,6 +349,8 @@ def main() -> None:
             f"add-on registration failed in _RestrictData context: {registration_error}"
         ) from registration_error
 
+    unregister_scene = None
+    unregister_cycles_baseline = {}
     try:
         scene = bpy.context.scene
         require(not restricted_accesses, f"register inspected bpy.data: {restricted_accesses}")
@@ -649,6 +689,118 @@ def main() -> None:
             )
         require(close(scene.world.node_tree.nodes["Background"].inputs["Strength"].default_value, 0.045), "Beauty did not restore world fill")
 
+        # Perfect Lab is one additive high-quality mode. It may use sharper
+        # Cycles sampling and a lower-energy light profile, but it must leave
+        # every authored material and all older render modes exactly intact.
+        perfect_cycles_baseline = {
+            attribute: getattr(scene.cycles, attribute)
+            for attribute in addon.PERFECT_CYCLES_SETTINGS
+            if hasattr(scene.cycles, attribute)
+        }
+        face_ior = float(face_principled.inputs["IOR"].default_value)
+        face_node_count = len(face.node_tree.nodes)
+        face_link_count = len(face.node_tree.links)
+        perfect_transforms = {
+            role: {
+                "location": tuple(light.location),
+                "rotation": tuple(light.rotation_euler),
+                "color": tuple(light.data.color),
+            }
+            for role, light in lights.items()
+        }
+        scene.xivblend_render_quality = addon.PERFECT_RENDER_MODE
+        require(scene.render.engine == "CYCLES", "Perfect Lab did not select Cycles")
+        require(
+            bool(scene.get(addon.PERFECT_CYCLES_ACTIVE_PROPERTY, False)),
+            "Perfect Lab did not protect the previous Cycles settings",
+        )
+        verify_perfect_profile(addon, scene, lights, beauty_values)
+        for role, light in lights.items():
+            baseline = perfect_transforms[role]
+            require(
+                tuple(light.location) == baseline["location"]
+                and tuple(light.rotation_euler) == baseline["rotation"]
+                and all(
+                    close(value, wanted)
+                    for value, wanted in zip(light.data.color, baseline["color"])
+                ),
+                f"Perfect Lab changed the authored {role} transform or Beauty color",
+            )
+        require(
+            close(face_principled.inputs["Subsurface Weight"].default_value, 0.27)
+            and close(face_principled.inputs["IOR"].default_value, face_ior)
+            and len(face.node_tree.nodes) == face_node_count
+            and len(face.node_tree.links) == face_link_count
+            and not bool(face.get(addon.FACE_SKIN_PROFILE_ACTIVE_PROPERTY, False)),
+            "Perfect Lab changed the authored face graph or sockets",
+        )
+        require(
+            close(body_principled.inputs["Subsurface Weight"].default_value, 0.33)
+            and close(low_sss_principled.inputs["Subsurface Weight"].default_value, 0.04)
+            and linked_principled.inputs["Subsurface Weight"].is_linked
+            and close(linked_value.outputs[0].default_value, 0.41)
+            and close(orphan_socket.default_value, 0.29),
+            "Perfect Lab changed a non-target or authored skin material",
+        )
+
+        scene.xivblend_color_preset = "ACCURATE"
+        require(
+            all(
+                all(close(channel, 1.0) for channel in light.data.color)
+                for light in lights.values()
+            ),
+            "Accurate Perfect Lab lights are not neutral",
+        )
+        scene.xivblend_color_preset = "BEAUTY"
+        verify_perfect_profile(addon, scene, lights, beauty_values)
+        for role, light in lights.items():
+            require(
+                all(
+                    close(value, wanted)
+                    for value, wanted in zip(
+                        light.data.color, perfect_transforms[role]["color"]
+                    )
+                ),
+                f"Beauty color did not restore the Perfect Lab {role} baseline",
+            )
+
+        scene.xivblend_render_quality = "PREVIEW"
+        require(
+            not bool(scene.get(addon.PERFECT_CYCLES_ACTIVE_PROPERTY, False)),
+            "Preview left Perfect Lab's Cycles override active",
+        )
+        for attribute, expected in perfect_cycles_baseline.items():
+            actual = getattr(scene.cycles, attribute)
+            require(
+                close(actual, expected) if isinstance(expected, float) else actual == expected,
+                f"Preview did not restore pre-Perfect Cycles {attribute}",
+            )
+        require(
+            close(face_principled.inputs["Subsurface Weight"].default_value, 0.27),
+            "Preview after Perfect Lab changed the authored face material",
+        )
+
+        scene.xivblend_render_quality = addon.PERFECT_RENDER_MODE
+        scene.xivblend_render_quality = "BEAUTY"
+        require(
+            close(
+                face_principled.inputs["Subsurface Weight"].default_value,
+                addon.FACE_SKIN_RENDER_SSS_WEIGHT,
+            ),
+            "legacy Beauty did not reapply its existing face profile after Perfect Lab",
+        )
+        for role, expected in beauty_values.items():
+            light = lights[role]
+            actual = (light.data.energy, light.data.size, light.data.size_y, light.data.spread)
+            require(
+                all(close(value, wanted) for value, wanted in zip(actual, expected)),
+                f"Perfect Lab did not return the {role} light to legacy Beauty exactly",
+            )
+        require(
+            close(scene.world.node_tree.nodes["Background"].inputs["Strength"].default_value, 0.045),
+            "Perfect Lab did not return the world to legacy Beauty exactly",
+        )
+
         # V2 Lab is additive: every candidate has its own normalized light rig,
         # preserves the source material, and can return to the exact legacy
         # Beauty setup. This is the safety net while the looks are evaluated.
@@ -876,8 +1028,119 @@ def main() -> None:
                 addon.Vector((0.25, -0.50, 1.00)),
                 2.0,
             )
+
+            perfect_saved_baseline = {
+                attribute: getattr(scene.cycles, attribute)
+                for attribute in addon.PERFECT_CYCLES_SETTINGS
+                if hasattr(scene.cycles, attribute)
+            }
+            scene.xivblend_render_quality = addon.PERFECT_RENDER_MODE
+            perfect_lights = {
+                role: next(
+                    light
+                    for light in addon._studio_lights(scene)
+                    if addon._studio_light_role(light) == role
+                )
+                for role in ("key", "fill", "rim")
+            }
+            verify_perfect_profile(
+                addon, scene, perfect_lights, beauty_values
+            )
+            require(
+                close(reopened_socket.default_value, 0.19)
+                and not bool(
+                    reopened_face.get(addon.FACE_SKIN_PROFILE_ACTIVE_PROPERTY, False)
+                ),
+                "Perfect Lab changed the authored face before save",
+            )
+            perfect_blend_path = str(Path(folder) / "saved-perfect.blend")
+            bpy.ops.wm.save_as_mainfile(filepath=perfect_blend_path, check_existing=False)
+            bpy.ops.wm.open_mainfile(filepath=perfect_blend_path)
+            scene = bpy.context.scene
+            require(
+                scene.xivblend_render_quality == addon.PERFECT_RENDER_MODE,
+                "saved Perfect Lab mode was lost",
+            )
+            reopened_face = bpy.data.materials["Eligible Face"]
+            reopened_socket = reopened_face.node_tree.nodes["Principled BSDF"].inputs[
+                "Subsurface Weight"
+            ]
+            perfect_lights = {
+                role: next(
+                    light
+                    for light in addon._studio_lights(scene)
+                    if addon._studio_light_role(light) == role
+                )
+                for role in ("key", "fill", "rim")
+            }
+            verify_perfect_profile(
+                addon, scene, perfect_lights, beauty_values
+            )
+            require(
+                close(reopened_socket.default_value, 0.19)
+                and not bool(
+                    reopened_face.get(addon.FACE_SKIN_PROFILE_ACTIVE_PROPERTY, False)
+                ),
+                "Perfect Lab reload mutated the authored face material",
+            )
+            scene.xivblend_render_quality = "PREVIEW"
+            for attribute, expected in perfect_saved_baseline.items():
+                actual = getattr(scene.cycles, attribute)
+                require(
+                    close(actual, expected)
+                    if isinstance(expected, float)
+                    else actual == expected,
+                    f"Preview after Perfect reload did not restore Cycles {attribute}",
+                )
+            for role, expected in beauty_values.items():
+                light = perfect_lights[role]
+                actual = (
+                    light.data.energy,
+                    light.data.size,
+                    light.data.size_y,
+                    light.data.spread,
+                )
+                require(
+                    all(close(value, wanted) for value, wanted in zip(actual, expected)),
+                    f"Preview after Perfect reload did not restore the {role} Beauty light",
+                )
+            require(
+                close(
+                    scene.world.node_tree.nodes["Background"].inputs[
+                        "Strength"
+                    ].default_value,
+                    0.045,
+                ),
+                "Preview after Perfect reload did not restore the Beauty world",
+            )
+
+            # Disabling the add-on while Perfect is active must also return
+            # user-owned Cycles options instead of leaving the Lab filter behind.
+            scene.cycles.pixel_filter_type = "GAUSSIAN"
+            scene.cycles.filter_width = 2.25
+            if hasattr(scene.cycles, "light_sampling_threshold"):
+                scene.cycles.light_sampling_threshold = 0.037
+            unregister_cycles_baseline = {
+                attribute: getattr(scene.cycles, attribute)
+                for attribute in addon.PERFECT_CYCLES_SETTINGS
+                if hasattr(scene.cycles, attribute)
+            }
+            unregister_scene = scene
+            scene.xivblend_render_quality = addon.PERFECT_RENDER_MODE
     finally:
         addon.unregister()
+
+    require(unregister_scene is not None, "unregister Perfect fixture was not created")
+    require(
+        not bool(unregister_scene.get(addon.PERFECT_CYCLES_ACTIVE_PROPERTY, False)),
+        "unregister left Perfect Lab's Cycles override active",
+    )
+    for attribute, expected in unregister_cycles_baseline.items():
+        actual = getattr(unregister_scene.cycles, attribute)
+        require(
+            close(actual, expected) if isinstance(expected, float) else actual == expected,
+            f"unregister did not restore pre-Perfect Cycles {attribute}",
+        )
 
     require(
         not hasattr(bpy.types.Scene, "xivblend_render_quality"),
