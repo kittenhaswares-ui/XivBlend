@@ -204,6 +204,54 @@ def create_material_fixture(scene, name, shader, value, subsurface, *, linked=Fa
     return material, principled, upstream
 
 
+def verify_v2_profile(addon, scene, lights, mode, center, scale) -> None:
+    profile = addon.CYCLES_V2_LIGHT_PROFILES[mode]
+    target = center + addon.Vector(
+        (0.0, 0.0, profile["target_height"] * scale)
+    )
+    for role, light in lights.items():
+        light_profile = profile["lights"][role]
+        expected_location = center + addon.Vector(light_profile["offset"]) * scale
+        require(
+            all(close(value, wanted) for value, wanted in zip(light.location, expected_location)),
+            f"{mode} placed the {role} light incorrectly",
+        )
+        require(
+            close(light.data.energy, light_profile["energy"] * scale * scale)
+            and close(light.data.size, light_profile["size"] * scale)
+            and close(light.data.size_y, light_profile["size_y"] * scale)
+            and close(light.data.spread, light_profile["spread"]),
+            f"{mode} configured the {role} softbox incorrectly",
+        )
+        require(
+            bool(light.data.use_shadow) == bool(light_profile["use_shadow"]),
+            f"{mode} configured the {role} shadow incorrectly",
+        )
+        forward = light.rotation_euler.to_quaternion() @ addon.Vector((0.0, 0.0, -1.0))
+        require(
+            forward.normalized().dot((target - light.location).normalized()) > 0.99999,
+            f"{mode} did not aim the {role} light at the portrait",
+        )
+        require(
+            all(
+                close(value, wanted)
+                for value, wanted in zip(light.data.color, light_profile["color"])
+            ),
+            f"{mode} configured the {role} color incorrectly",
+        )
+    require(
+        close(
+            scene.world.node_tree.nodes["Background"].inputs["Strength"].default_value,
+            profile["world_strength"],
+        ),
+        f"{mode} world fill changed",
+    )
+    require(
+        close(scene.view_settings.exposure, profile["exposure"]),
+        f"{mode} exposure changed",
+    )
+
+
 class _RestrictedData:
     """Fail loudly if add-on registration tries to inspect the open file."""
 
@@ -288,6 +336,15 @@ def main() -> None:
         require(close(scene.view_settings.exposure, 1.25), "load_post changed unrelated exposure")
 
         lights, beauty_values, user_light, user_area = create_legacy_studio(scene)
+        legacy_rig_state = {
+            role: {
+                "location": tuple(light.location),
+                "rotation": tuple(light.rotation_euler),
+                "color": tuple(light.data.color),
+                "shadow": bool(light.data.use_shadow),
+            }
+            for role, light in lights.items()
+        }
         user_energy = float(user_light.data.energy)
         user_area_state = (float(user_area.data.energy), tuple(user_area.location))
         scene["xivblend_studio_center"] = (0.25, -0.50, 1.00)
@@ -317,6 +374,50 @@ def main() -> None:
             "Subsurface Weight"
         ]
         orphan_socket.default_value = 0.29
+
+        # An old export may not have persistent Beauty baselines yet. Color may
+        # be the first control used, and Accurate must not accidentally become
+        # the stored white baseline before V2 captures the remaining rig.
+        scene.xivblend_color_preset = "ACCURATE"
+        require(
+            all(
+                all(close(channel, 1.0) for channel in light.data.color)
+                for light in lights.values()
+            ),
+            "Accurate-first migration did not temporarily neutralize the rig",
+        )
+        scene.xivblend_render_quality = "MOOD_V2"
+        scene.xivblend_color_preset = "BEAUTY"
+        scene.xivblend_render_quality = "PREVIEW"
+        for role, expected in beauty_values.items():
+            light = lights[role]
+            actual = (light.data.energy, light.data.size, light.data.size_y, light.data.spread)
+            restored = legacy_rig_state[role]
+            require(
+                all(close(value, wanted) for value, wanted in zip(actual, expected))
+                and all(
+                    close(value, wanted)
+                    for value, wanted in zip(light.location, restored["location"])
+                )
+                and all(
+                    close(value, wanted)
+                    for value, wanted in zip(light.rotation_euler, restored["rotation"])
+                )
+                and all(
+                    close(value, wanted)
+                    for value, wanted in zip(light.data.color, restored["color"])
+                )
+                and bool(light.data.use_shadow) == restored["shadow"],
+                f"V2-first migration did not restore the old {role} rig exactly",
+            )
+        require(
+            close(scene.world.node_tree.nodes["Background"].inputs["Strength"].default_value, 0.045),
+            "V2-first migration did not restore the old world fill",
+        )
+        require(
+            close(face_principled.inputs["Subsurface Weight"].default_value, 0.27),
+            "V2-first migration changed the authored face material",
+        )
 
         scene.xivblend_render_quality = "ANIMATE"
         require(scene.render.engine == "BLENDER_EEVEE", "Animate did not retain Eevee renders")
@@ -368,6 +469,44 @@ def main() -> None:
                 all(close(value, wanted) for value, wanted in zip(actual, expected)),
                 f"Beauty did not preserve the {role} light baseline",
             )
+
+        # V2 in another scene must not silently turn off the legacy face look
+        # in this scene. Distinct scene materials can retain independent modes.
+        legacy_scene = scene
+        v2_scene = bpy.data.scenes.new("Independent V2 Scene")
+        v2_face, v2_principled, _ = create_material_fixture(
+            v2_scene,
+            "Independent V2 Face",
+            "skin.shpk",
+            "GetMaterialValueFace",
+            0.31,
+        )
+        bpy.context.window.scene = v2_scene
+        v2_scene.xivblend_render_quality = "BEAUTY"
+        require(
+            close(
+                v2_principled.inputs["Subsurface Weight"].default_value,
+                addon.FACE_SKIN_RENDER_SSS_WEIGHT,
+            ),
+            "independent scene did not apply legacy Beauty face detail",
+        )
+        v2_scene.xivblend_render_quality = "BEAUTY_V2"
+        require(
+            close(v2_principled.inputs["Subsurface Weight"].default_value, 0.31)
+            and not bool(v2_face.get(addon.FACE_SKIN_PROFILE_ACTIVE_PROPERTY, False)),
+            "V2 did not restore the current scene's authored face material",
+        )
+        require(
+            close(
+                face_principled.inputs["Subsurface Weight"].default_value,
+                addon.FACE_SKIN_RENDER_SSS_WEIGHT,
+            )
+            and bool(face.get(addon.FACE_SKIN_PROFILE_ACTIVE_PROPERTY, False)),
+            "V2 in another scene disabled the legacy face look",
+        )
+        bpy.context.window.scene = legacy_scene
+        bpy.data.scenes.remove(v2_scene)
+        scene = legacy_scene
 
         scene.xivblend_render_quality = "DRAMATIC"
         require(scene.render.engine == "CYCLES", "Dramatic Detail did not select Cycles")
@@ -510,6 +649,58 @@ def main() -> None:
             )
         require(close(scene.world.node_tree.nodes["Background"].inputs["Strength"].default_value, 0.045), "Beauty did not restore world fill")
 
+        # V2 Lab is additive: every candidate has its own normalized light rig,
+        # preserves the source material, and can return to the exact legacy
+        # Beauty setup. This is the safety net while the looks are evaluated.
+        center = addon.Vector((0.25, -0.50, 1.00))
+        for mode in ("BEAUTY_V2", "DETAIL_V2", "MOOD_V2"):
+            scene.xivblend_render_quality = mode
+            require(scene.render.engine == "CYCLES", f"{mode} did not select Cycles")
+            verify_v2_profile(addon, scene, lights, mode, center, 2.0)
+            require(
+                close(face_principled.inputs["Subsurface Weight"].default_value, 0.27)
+                and not bool(face.get(addon.FACE_SKIN_PROFILE_ACTIVE_PROPERTY, False)),
+                f"{mode} did not restore the authored face subsurface value",
+            )
+            require(
+                close(body_principled.inputs["Subsurface Weight"].default_value, 0.33),
+                f"{mode} changed body skin",
+            )
+            require(close(user_light.data.energy, user_energy), f"{mode} changed a user light")
+            require(
+                close(user_area.data.energy, user_area_state[0])
+                and tuple(user_area.location) == user_area_state[1],
+                f"{mode} changed an unrelated user area light",
+            )
+
+        scene.xivblend_color_preset = "ACCURATE"
+        require(
+            all(all(close(channel, 1.0) for channel in light.data.color) for light in lights.values()),
+            "accurate-color V2 lights are not neutral",
+        )
+        scene.xivblend_color_preset = "BEAUTY"
+        verify_v2_profile(addon, scene, lights, "MOOD_V2", center, 2.0)
+
+        scene.xivblend_render_quality = "BEAUTY"
+        require(
+            close(
+                face_principled.inputs["Subsurface Weight"].default_value,
+                addon.FACE_SKIN_RENDER_SSS_WEIGHT,
+            ),
+            "legacy Beauty no longer applies its existing face profile after V2",
+        )
+        for role, expected in beauty_values.items():
+            light = lights[role]
+            actual = (light.data.energy, light.data.size, light.data.size_y, light.data.spread)
+            require(
+                all(close(value, wanted) for value, wanted in zip(actual, expected)),
+                f"V2 did not return the {role} light to legacy Beauty exactly",
+            )
+        require(
+            close(scene.world.node_tree.nodes["Background"].inputs["Strength"].default_value, 0.045),
+            "V2 did not return the world to legacy Beauty exactly",
+        )
+
         scene.xivblend_render_quality = "DRAMATIC"
         for role, expected in dramatic_values.items():
             light = lights[role]
@@ -639,6 +830,51 @@ def main() -> None:
             require(
                 close(reopened_socket.default_value, 0.19),
                 "Preview after Mood reload did not restore the saved face baseline",
+            )
+
+            # A V2 file reopens into the same candidate without persisting any
+            # temporary face-material mutation.
+            scene.xivblend_render_quality = "DETAIL_V2"
+            require(
+                close(reopened_socket.default_value, 0.19)
+                and not bool(
+                    reopened_face.get(addon.FACE_SKIN_PROFILE_ACTIVE_PROPERTY, False)
+                ),
+                "Detail V2 changed the authored face before save",
+            )
+            v2_blend_path = str(Path(folder) / "saved-detail-v2.blend")
+            bpy.ops.wm.save_as_mainfile(filepath=v2_blend_path, check_existing=False)
+            bpy.ops.wm.open_mainfile(filepath=v2_blend_path)
+            scene = bpy.context.scene
+            require(
+                scene.xivblend_render_quality == "DETAIL_V2",
+                "saved Detail V2 mode was lost",
+            )
+            reopened_face = bpy.data.materials["Eligible Face"]
+            reopened_socket = reopened_face.node_tree.nodes["Principled BSDF"].inputs[
+                "Subsurface Weight"
+            ]
+            require(
+                close(reopened_socket.default_value, 0.19)
+                and not bool(
+                    reopened_face.get(addon.FACE_SKIN_PROFILE_ACTIVE_PROPERTY, False)
+                ),
+                "Detail V2 reload mutated the authored face subsurface value",
+            )
+            verify_v2_profile(
+                addon,
+                scene,
+                {
+                    role: next(
+                        light
+                        for light in addon._studio_lights(scene)
+                        if addon._studio_light_role(light) == role
+                    )
+                    for role in ("key", "fill", "rim")
+                },
+                "DETAIL_V2",
+                addon.Vector((0.25, -0.50, 1.00)),
+                2.0,
             )
     finally:
         addon.unregister()

@@ -145,6 +145,120 @@ MOOD_WORLD_STRENGTH = 0.0015
 BEAUTY_EXPOSURE = -0.40
 DRAMATIC_EXPOSURE = -0.55
 MOOD_EXPOSURE = -0.65
+# Experimental second-generation Cycles looks. These are deliberately kept
+# separate from the shipped Beauty/Detail/Mood profiles so artists can compare
+# them in the same file and return to the old setup without any drift.
+#
+# Positions and sizes are normalized to the captured character scale. The
+# authored materials stay untouched; V2 gets its extra surface definition from
+# controlled light direction and contrast instead of shader rewrites.
+CYCLES_V2_LIGHT_PROFILES = {
+    "BEAUTY_V2": {
+        "target_height": 0.32,
+        "world_strength": 0.008,
+        "exposure": -0.35,
+        "lights": {
+            "key": {
+                "offset": (-1.20, -1.05, 1.20),
+                "energy": 48.0,
+                "size": 0.52,
+                "size_y": 0.85,
+                "spread": math.radians(100.0),
+                "color": (1.0, 0.965, 0.94),
+                "use_shadow": True,
+            },
+            "fill": {
+                "offset": (1.25, -1.10, 0.65),
+                "energy": 2.2,
+                "size": 1.30,
+                "size_y": 1.60,
+                "spread": math.radians(115.0),
+                "color": (0.82, 0.90, 1.0),
+                "use_shadow": False,
+            },
+            "rim": {
+                "offset": (0.85, 0.95, 1.25),
+                "energy": 11.0,
+                "size": 0.25,
+                "size_y": 1.10,
+                "spread": math.radians(75.0),
+                "color": (0.72, 0.84, 1.0),
+                "use_shadow": False,
+            },
+        },
+    },
+    "DETAIL_V2": {
+        "target_height": 0.32,
+        "world_strength": 0.005,
+        "exposure": -0.40,
+        "lights": {
+            "key": {
+                "offset": (-1.35, -0.80, 1.15),
+                "energy": 42.0,
+                "size": 0.36,
+                "size_y": 0.70,
+                "spread": math.radians(80.0),
+                "color": (1.0, 0.94, 0.88),
+                "use_shadow": True,
+            },
+            "fill": {
+                "offset": (1.20, -1.05, 0.55),
+                "energy": 1.8,
+                "size": 1.10,
+                "size_y": 1.40,
+                "spread": math.radians(100.0),
+                "color": (0.78, 0.88, 1.0),
+                "use_shadow": False,
+            },
+            "rim": {
+                "offset": (0.90, 0.85, 1.15),
+                "energy": 13.0,
+                "size": 0.20,
+                "size_y": 1.00,
+                "spread": math.radians(65.0),
+                "color": (0.64, 0.78, 1.0),
+                "use_shadow": False,
+            },
+        },
+    },
+    "MOOD_V2": {
+        "target_height": 0.32,
+        "world_strength": 0.0025,
+        "exposure": -0.50,
+        "lights": {
+            "key": {
+                "offset": (-1.45, -0.55, 1.08),
+                "energy": 38.0,
+                "size": 0.40,
+                "size_y": 0.75,
+                "spread": math.radians(70.0),
+                "color": (1.0, 0.86, 0.72),
+                "use_shadow": True,
+            },
+            "fill": {
+                "offset": (0.75, -1.25, 0.45),
+                "energy": 1.3,
+                "size": 0.80,
+                "size_y": 1.00,
+                "spread": math.radians(100.0),
+                "color": (0.65, 0.78, 1.0),
+                "use_shadow": False,
+            },
+            "rim": {
+                "offset": (1.10, 0.65, 1.08),
+                "energy": 16.0,
+                "size": 0.16,
+                "size_y": 0.75,
+                "spread": math.radians(55.0),
+                "color": (0.46, 0.66, 1.0),
+                "use_shadow": False,
+            },
+        },
+    },
+}
+LEGACY_FINAL_RENDER_MODES = frozenset({"BEAUTY", "DRAMATIC", "MOOD"})
+V2_RENDER_MODES = frozenset(CYCLES_V2_LIGHT_PROFILES)
+CYCLES_RENDER_MODES = LEGACY_FINAL_RENDER_MODES | V2_RENDER_MODES
 FACE_SKIN_BASELINE_SSS_PROPERTY = "xivblend_face_skin_beauty_sss_weight"
 FACE_SKIN_PROFILE_ACTIVE_PROPERTY = "xivblend_face_skin_profile_active"
 FACE_SKIN_NODE_PROPERTY = "xivblend_face_skin_principled_node"
@@ -3060,6 +3174,12 @@ def _beauty_light_baseline(light):
     return baseline
 
 
+def _capture_studio_light_baselines(scene):
+    """Capture an old file's authored rig before a renderer changes shadows."""
+    for light in _studio_lights(scene):
+        _beauty_light_baseline(light)
+
+
 def _restore_beauty_light(light, baseline):
     for attribute in BEAUTY_LIGHT_PROPERTIES:
         _set_if_present(light.data, attribute, baseline[attribute])
@@ -3106,6 +3226,9 @@ def _aim_light(light, target):
 
 
 def _render_exposure(mode):
+    v2_profile = CYCLES_V2_LIGHT_PROFILES.get(mode)
+    if v2_profile is not None:
+        return v2_profile["exposure"]
     if mode == "MOOD":
         return MOOD_EXPOSURE
     if mode == "DRAMATIC":
@@ -3116,6 +3239,12 @@ def _render_exposure(mode):
 def _studio_light_colors(preset, mode):
     if preset == "ACCURATE":
         return {role: (1.0, 1.0, 1.0) for role in MOOD_LIGHT_PROFILE}
+    v2_profile = CYCLES_V2_LIGHT_PROFILES.get(mode)
+    if v2_profile is not None:
+        return {
+            role: light_profile["color"]
+            for role, light_profile in v2_profile["lights"].items()
+        }
     if mode == "MOOD":
         return MOOD_LIGHT_COLORS
     # Beauty, Detail and both fast modes use the exact colors captured from
@@ -3159,6 +3288,7 @@ def _managed_world_background(scene):
 def _apply_studio_light_profile(scene, mode):
     dramatic = mode == "DRAMATIC"
     mood = mode == "MOOD"
+    v2_profile = CYCLES_V2_LIGHT_PROFILES.get(mode)
     baselines = {}
     for light in _studio_lights(scene):
         role = _studio_light_role(light)
@@ -3188,6 +3318,20 @@ def _apply_studio_light_profile(scene, mode):
             light.data.spread = profile["spread"]
             light.data.use_shadow = profile["use_shadow"]
             _aim_light(light, target)
+    elif v2_profile is not None:
+        center, scale = _studio_geometry(scene, baselines)
+        target = center + Vector(
+            (0.0, 0.0, v2_profile["target_height"] * scale)
+        )
+        for light in baselines:
+            profile = v2_profile["lights"][_studio_light_role(light)]
+            light.location = center + Vector(profile["offset"]) * scale
+            light.data.energy = profile["energy"] * scale * scale
+            light.data.size = profile["size"] * scale
+            light.data.size_y = profile["size_y"] * scale
+            light.data.spread = profile["spread"]
+            light.data.use_shadow = profile["use_shadow"]
+            _aim_light(light, target)
 
     _apply_studio_light_colors(scene, mode)
 
@@ -3202,6 +3346,8 @@ def _apply_studio_light_profile(scene, mode):
             strength *= DRAMATIC_WORLD_STRENGTH_SCALE
         elif mood:
             strength = MOOD_WORLD_STRENGTH
+        elif v2_profile is not None:
+            strength = v2_profile["world_strength"]
         background.inputs["Strength"].default_value = strength
 
     scene.view_settings.exposure = _render_exposure(mode)
@@ -3297,17 +3443,22 @@ def _apply_face_skin_materials(materials, enabled):
     return changed
 
 
-def _apply_face_skin_profile(scene, enabled):
+def _apply_face_skin_profile(scene, enabled, *, restore_all=True):
     """Reduce waxy face scattering for final renders without rewriting maps."""
-    materials = (
-        _scene_face_skin_materials(scene)
-        if enabled
-        else {
+    if enabled:
+        materials = _scene_face_skin_materials(scene)
+    elif restore_all:
+        materials = {
             material
             for material in bpy.data.materials
             if bool(material.get(FACE_SKIN_PROFILE_ACTIVE_PROPERTY, False))
         }
-    )
+    else:
+        materials = {
+            material
+            for material in _scene_face_skin_materials(scene)
+            if bool(material.get(FACE_SKIN_PROFILE_ACTIVE_PROPERTY, False))
+        }
     changed = _apply_face_skin_materials(materials, enabled)
     scene["xivblend_face_skin_profile_materials"] = changed if enabled else 0
     return changed
@@ -3402,6 +3553,10 @@ def _configure_cycles(scene):
 def _apply_render_quality(context, mode, *, switch_viewport=True):
     scene = context.scene
     _clear_legacy_preview_overrides()
+    # On pre-baseline exports, Eevee/Cycles setup can alter light shadow flags.
+    # Snapshot the authored setup first so every old and V2 mode remains fully
+    # reversible even when V2 is the first button the artist presses.
+    _capture_studio_light_baselines(scene)
     if mode == "ANIMATE":
         _configure_eevee(scene)
         _apply_studio_light_profile(scene, mode)
@@ -3430,9 +3585,28 @@ def _apply_render_quality(context, mode, *, switch_viewport=True):
         scene["xivblend_cycles_device"] = device
         count = _set_viewport_mode("MOOD") if switch_viewport else 0
         message = f"Mood Portrait: raking side key, deep shadow, cool edge • {device}"
+    elif mode in V2_RENDER_MODES:
+        device = _configure_cycles(scene)
+        _apply_studio_light_profile(scene, mode)
+        scene["xivblend_cycles_device"] = device
+        count = _set_viewport_mode(mode) if switch_viewport else 0
+        labels = {
+            "BEAUTY_V2": "Beauty V2 Lab: clean Cycles portrait with authored materials",
+            "DETAIL_V2": "Detail V2 Lab: raking Cycles light reveals real surface detail",
+            "MOOD_V2": "Mood V2 Lab: dramatic photographic key with readable shadow",
+        }
+        message = f"{labels[mode]} • {device}"
     else:
         raise ClipError(f"Unknown render quality preset: {mode}")
-    _apply_face_skin_profile(scene, mode in {"BEAUTY", "DRAMATIC", "MOOD"})
+    # Keep the legacy face adjustment only for the original modes. V2 restores
+    # authored SSS in this scene without disabling a legacy look in another
+    # scene; Preview/Animate still perform the historical global cleanup.
+    if mode in LEGACY_FINAL_RENDER_MODES:
+        _apply_face_skin_profile(scene, True)
+    elif mode in V2_RENDER_MODES:
+        _apply_face_skin_profile(scene, False, restore_all=False)
+    else:
+        _apply_face_skin_profile(scene, False)
     scene["xivblend_render_quality"] = mode
     _set_render_status(message)
     return message
@@ -3473,6 +3647,10 @@ def _apply_background_preset(scene, preset):
 
 
 def _apply_color_preset(scene, preset):
+    # Color can be the first Render Studio control used in an old export.
+    # Preserve its authored light colors before Accurate temporarily whitens
+    # the rig, otherwise that neutral preview would become the false baseline.
+    _capture_studio_light_baselines(scene)
     if preset == "ACCURATE":
         scene.view_settings.view_transform = "Khronos PBR Neutral"
         scene.view_settings.look = "None"
@@ -3910,12 +4088,20 @@ class XIVBLEND_PT_render_studio(Panel):
         final_row.prop_enum(scene, "xivblend_render_quality", "BEAUTY")
         final_row.prop_enum(scene, "xivblend_render_quality", "DRAMATIC")
         final_row.prop_enum(scene, "xivblend_render_quality", "MOOD")
+        quality.label(text="V2 Lab • original presets stay available", icon="EXPERIMENTAL")
+        v2_row = quality.row(align=True)
+        v2_row.prop_enum(scene, "xivblend_render_quality", "BEAUTY_V2")
+        v2_row.prop_enum(scene, "xivblend_render_quality", "DETAIL_V2")
+        v2_row.prop_enum(scene, "xivblend_render_quality", "MOOD_V2")
         descriptions = {
             "ANIMATE": "Solid viewport • fastest posing • no shader changes",
             "PREVIEW": "Eevee • real materials • quick preview",
             "BEAUTY": "Cycles • adaptive samples • denoised final image",
             "DRAMATIC": "Cycles • deeper shadows • stronger surface detail",
             "MOOD": "Cycles • Rembrandt side key • deep cinematic shadow",
+            "BEAUTY_V2": "V2 Lab • Eevee clarity with cleaner Cycles light",
+            "DETAIL_V2": "V2 Lab • real normals, folds and roughness through raking light",
+            "MOOD_V2": "V2 Lab • photographic contrast without crushed shadow",
         }
         quality.label(text=descriptions.get(scene.xivblend_render_quality, ""), icon="INFO")
 
@@ -3924,7 +4110,7 @@ class XIVBLEND_PT_render_studio(Panel):
         appearance.prop(scene, "xivblend_background_preset", text="Background")
         appearance.prop(scene, "xivblend_color_preset", text="Color")
         appearance.prop(scene, "xivblend_output_preset", text="File")
-        if scene.xivblend_render_quality in {"BEAUTY", "DRAMATIC", "MOOD"}:
+        if scene.xivblend_render_quality in CYCLES_RENDER_MODES:
             device = str(
                 scene.get(
                     "xivblend_cycles_device",
@@ -4034,7 +4220,7 @@ def _resume_after_save():
                 scene.get("xivblend_render_quality", "PREVIEW"),
             )
         )
-        if mode in {"BEAUTY", "DRAMATIC", "MOOD"}:
+        if mode in LEGACY_FINAL_RENDER_MODES:
             eligible_skin_materials.update(_scene_face_skin_materials(scene))
     skin_materials = {
         material
@@ -4089,7 +4275,7 @@ def _load_post_handler(_filepath):
                 scene.get("xivblend_render_quality", "PREVIEW"),
             )
         )
-        if mode not in {"ANIMATE", "PREVIEW", "BEAUTY", "DRAMATIC", "MOOD"}:
+        if mode not in {"ANIMATE", "PREVIEW"} | CYCLES_RENDER_MODES:
             mode = "PREVIEW"
         # Realize the saved preset after every file load. This migrates old
         # Beauty files from eight transparent bounces without forcing their
@@ -4138,7 +4324,7 @@ def register():
     )
     bpy.types.Scene.xivblend_render_quality = EnumProperty(
         name="Render quality",
-        description="Choose a lightweight viewport, Eevee preview, or one of three Cycles portrait looks",
+        description="Choose a lightweight viewport, Eevee preview, or a Cycles portrait look",
         items=(
             ("ANIMATE", "Animate", "Fast Solid viewport; keeps every material untouched", "PLAY", 0),
             ("PREVIEW", "Preview", "Fast Eevee render with the real materials", "SHADING_RENDERED", 1),
@@ -4156,6 +4342,27 @@ def register():
                 "Atmospheric Cycles portrait with a raking warm key, deep shadow, and cool edge light",
                 "LIGHT_SPOT",
                 4,
+            ),
+            (
+                "BEAUTY_V2",
+                "Beauty V2",
+                "Experimental clean Cycles portrait that preserves the authored material graph",
+                "RENDER_STILL",
+                5,
+            ),
+            (
+                "DETAIL_V2",
+                "Detail V2",
+                "Experimental raking-light Cycles portrait for real texture, fold, and normal detail",
+                "LIGHT_AREA",
+                6,
+            ),
+            (
+                "MOOD_V2",
+                "Mood V2",
+                "Experimental dramatic studio portrait with controlled highlights and readable shadow",
+                "LIGHT_SPOT",
+                7,
             ),
         ),
         default="PREVIEW",
