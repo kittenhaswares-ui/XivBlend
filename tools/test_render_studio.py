@@ -204,6 +204,421 @@ def create_material_fixture(scene, name, shader, value, subsurface, *, linked=Fa
     return material, principled, upstream
 
 
+def corner_normal_signature(mesh):
+    return tuple(
+        tuple(round(float(component), 8) for component in normal.vector)
+        for normal in mesh.corner_normals
+    )
+
+
+def create_seam_fixture(scene, addon):
+    """Create a posed seam plus static and non-skin exclusion controls."""
+
+    collection = bpy.data.collections.new("Legs - Seam Test Fixture")
+    collection[addon.PART_CATEGORY_PROPERTY] = "Legs"
+    scene.collection.children.link(collection)
+
+    material = bpy.data.materials.new("Seam Test Skin")
+    material["ShaderPackage"] = "skin.shpk"
+    game_path = "chara/equipment/e0000/model/c0201e0000_dwn.mdl"
+    segments = 8
+
+    def create_shell(
+        name,
+        levels,
+        normal_offset,
+        *,
+        x_offset=0.0,
+        owner_collection=collection,
+        owner_material=material,
+    ):
+        vertices = [
+            (
+                x_offset
+                + 0.25 * math.cos((2.0 * math.pi * segment) / segments),
+                0.25 * math.sin((2.0 * math.pi * segment) / segments),
+                z,
+            )
+            for z in levels
+            for segment in range(segments)
+        ]
+        faces = []
+        for level in range(len(levels) - 1):
+            for segment in range(segments):
+                next_segment = (segment + 1) % segments
+                lower = level * segments
+                upper = (level + 1) * segments
+                faces.append(
+                    (
+                        lower + segment,
+                        lower + next_segment,
+                        upper + next_segment,
+                        upper + segment,
+                    )
+                )
+        normals = [
+            (
+                math.cos(
+                    (2.0 * math.pi * (index % segments)) / segments
+                    + normal_offset
+                ),
+                math.sin(
+                    (2.0 * math.pi * (index % segments)) / segments
+                    + normal_offset
+                ),
+                0.0,
+            )
+            for index in range(len(vertices))
+        ]
+        mesh = bpy.data.meshes.new(f"{name} Mesh")
+        mesh.from_pydata(vertices, [], faces)
+        mesh.update()
+        for polygon in mesh.polygons:
+            polygon.use_smooth = True
+        mesh.normals_split_custom_set_from_vertices(normals)
+        mesh["modelGamePath"] = game_path
+        mesh.materials.append(owner_material)
+        obj = bpy.data.objects.new(name, mesh)
+        owner_collection.objects.link(obj)
+        group = obj.vertex_groups.new(name="j_root")
+        group.add(list(range(len(vertices))), 1.0, "REPLACE")
+        return obj
+
+    def create_armature(name, pose_scale):
+        armature_data = bpy.data.armatures.new(f"{name} Data")
+        armature = bpy.data.objects.new(name, armature_data)
+        scene.collection.objects.link(armature)
+        previous_active = bpy.context.view_layer.objects.active
+        previous_selected = list(bpy.context.selected_objects)
+        for selected in previous_selected:
+            selected.select_set(False)
+        armature.select_set(True)
+        bpy.context.view_layer.objects.active = armature
+        bpy.ops.object.mode_set(mode="EDIT")
+        bone = armature_data.edit_bones.new("j_root")
+        bone.head = (0.0, 0.0, -2.0)
+        bone.tail = (0.0, 0.0, 2.0)
+        bpy.ops.object.mode_set(mode="OBJECT")
+        armature.pose.bones["j_root"].scale = pose_scale
+        armature.select_set(False)
+        for selected in previous_selected:
+            try:
+                selected.select_set(True)
+            except (ReferenceError, RuntimeError):
+                pass
+        if previous_active is not None:
+            bpy.context.view_layer.objects.active = previous_active
+        return armature
+
+    # The source has more polygons, giving every pair a deterministic,
+    # acyclic high-detail-to-low-detail direction. A non-uniform posed bone
+    # magnifies the small authored normal delta while preserving coincident
+    # positions and identical weights, matching the real disconnected-primitive
+    # failure mode instead of testing a static authored seam.
+    source = create_shell("Seam Test Source", (0.0, 0.5, 1.0), 0.0)
+    target = create_shell(
+        "Seam Test Target",
+        (-1.0, 0.0),
+        math.radians(1.0),
+    )
+    armature = create_armature("Seam Test Armature", (0.02, 10.00, 1.00))
+    for obj in (source, target):
+        modifier = obj.modifiers.new("Armature", "ARMATURE")
+        modifier.object = armature
+
+    # Same valid skin metadata and same 1-degree authored seam, but without a
+    # pose-created increase. It must remain untouched.
+    static_source = create_shell(
+        "Static Seam Source",
+        (0.0, 0.5, 1.0),
+        0.0,
+        x_offset=2.0,
+    )
+    static_target = create_shell(
+        "Static Seam Target",
+        (-1.0, 0.0),
+        math.radians(1.0),
+        x_offset=2.0,
+    )
+    static_armature = create_armature(
+        "Static Seam Armature",
+        (1.0, 1.0, 1.0),
+    )
+    for obj in (static_source, static_target):
+        modifier = obj.modifiers.new("Armature", "ARMATURE")
+        modifier.object = static_armature
+
+    # A geometrically similar clothing pair must be rejected before boundary
+    # analysis because it is not skin.shpk.
+    clothes_material = bpy.data.materials.new("Seam Test Clothing")
+    clothes_material["ShaderPackage"] = "character.shpk"
+    clothes_source = create_shell(
+        "Clothing Seam Source",
+        (0.0, 0.5, 1.0),
+        0.0,
+        x_offset=4.0,
+        owner_material=clothes_material,
+    )
+    clothes_target = create_shell(
+        "Clothing Seam Target",
+        (-1.0, 0.0),
+        math.radians(1.0),
+        x_offset=4.0,
+        owner_material=clothes_material,
+    )
+    for obj in (clothes_source, clothes_target):
+        modifier = obj.modifiers.new("Armature", "ARMATURE")
+        modifier.object = static_armature
+
+    bpy.context.view_layer.update()
+    return {
+        "collection": collection,
+        "source": source,
+        "target": target,
+        "armature": armature,
+        "target_ring": set(range(segments, segments * 2)),
+        "source_normals": corner_normal_signature(source.data),
+        "target_normals": corner_normal_signature(target.data),
+        "static_source": static_source,
+        "static_target": static_target,
+        "static_source_normals": corner_normal_signature(static_source.data),
+        "static_target_normals": corner_normal_signature(static_target.data),
+        "clothes_source": clothes_source,
+        "clothes_target": clothes_target,
+    }
+
+
+def resolve_seam_fixture(reference):
+    """Resolve fixture IDs again after Blender replaces the open Main database."""
+
+    return {
+        "source": bpy.data.objects["Seam Test Source"],
+        "target": bpy.data.objects["Seam Test Target"],
+        "target_ring": set(reference["target_ring"]),
+        "source_normals": reference["source_normals"],
+        "target_normals": reference["target_normals"],
+        "static_source": bpy.data.objects["Static Seam Source"],
+        "static_target": bpy.data.objects["Static Seam Target"],
+        "static_source_normals": reference["static_source_normals"],
+        "static_target_normals": reference["static_target_normals"],
+        "clothes_source": bpy.data.objects["Clothing Seam Source"],
+        "clothes_target": bpy.data.objects["Clothing Seam Target"],
+    }
+
+
+def seam_angle_stats(addon, left, right):
+    left_snapshot = addon._seam_boundary_snapshot(bpy.context, left)
+    right_snapshot = addon._seam_boundary_snapshot(bpy.context, right)
+    matches = addon._reciprocal_seam_matches(
+        left_snapshot,
+        right_snapshot,
+        1.0e-5,
+    )
+    rest = sorted(
+        addon._angle_between(
+            left_snapshot["rest_normals"][left_index],
+            right_snapshot["rest_normals"][right_index],
+        )
+        for left_index, right_index, _distance in matches
+    )
+    posed = sorted(
+        addon._angle_between(
+            left_snapshot["posed_normals"][left_index],
+            right_snapshot["posed_normals"][right_index],
+        )
+        for left_index, right_index, _distance in matches
+    )
+    p95 = min(len(rest) - 1, int(round((len(rest) - 1) * 0.95)))
+    return left_snapshot, right_snapshot, matches, rest, posed, p95
+
+
+def verify_seam_fixture_preconditions(addon, fixture):
+    (
+        source_snapshot,
+        target_snapshot,
+        _matches,
+        rest,
+        posed,
+        p95,
+    ) = seam_angle_stats(addon, fixture["source"], fixture["target"])
+    require(
+        posed[p95] - rest[p95] >= addon.PERFECT_SEAM_MIN_P95_INCREASE
+        and posed[-1] - rest[-1] >= addon.PERFECT_SEAM_MIN_MAX_INCREASE
+        and addon._seam_interface(
+            fixture["source"],
+            fixture["target"],
+            source_snapshot,
+            target_snapshot,
+            1.0e-5,
+        )
+        is not None,
+        "posed seam fixture does not exercise the pose-increase eligibility guard",
+    )
+
+    (
+        static_source_snapshot,
+        static_target_snapshot,
+        _static_matches,
+        static_rest,
+        static_posed,
+        static_p95,
+    ) = seam_angle_stats(
+        addon,
+        fixture["static_source"],
+        fixture["static_target"],
+    )
+    require(
+        abs(static_posed[static_p95] - static_rest[static_p95])
+        < math.radians(0.01)
+        and abs(static_posed[-1] - static_rest[-1]) < math.radians(0.01)
+        and addon._seam_interface(
+            fixture["static_source"],
+            fixture["static_target"],
+            static_source_snapshot,
+            static_target_snapshot,
+            1.0e-5,
+        )
+        is None,
+        "static authored seam was not rejected by the pose-increase guard",
+    )
+    require(
+        addon._seam_object_signature(
+            bpy.context.scene,
+            fixture["clothes_source"],
+        )
+        is None
+        and addon._seam_object_signature(
+            bpy.context.scene,
+            fixture["clothes_target"],
+        )
+        is None,
+        "non-skin clothing entered seam stabilization",
+    )
+
+
+def verify_seam_stabilizer(addon, scene, fixture, *, visible=True):
+    owned = list(addon._owned_seam_modifiers(scene))
+    require(
+        len(owned) == 1,
+        "Perfect Final did not keep one seam stabilizer: "
+        + repr([(obj.name, modifier.name) for obj, modifier in owned]),
+    )
+    target, modifier = owned[0]
+    require(
+        target == fixture["target"] and modifier.object == fixture["source"],
+        "seam stabilizer did not use the deterministic source-to-target direction",
+    )
+    require(
+        bool(modifier.show_viewport) == visible
+        and bool(modifier.show_render) == visible,
+        "seam stabilizer visibility does not match the render mode: "
+        f"viewport={modifier.show_viewport}, render={modifier.show_render}",
+    )
+    require(
+        modifier.type == "DATA_TRANSFER"
+        and modifier.use_object_transform
+        and modifier.use_loop_data
+        and set(modifier.data_types_loops) == {"CUSTOM_NORMAL"}
+        and modifier.loop_mapping == "POLYINTERP_NEAREST"
+        and modifier.mix_mode == "REPLACE"
+        and close(modifier.mix_factor, 1.0)
+        and modifier.use_max_distance
+        and close(
+            modifier.max_distance,
+            min(
+                0.001,
+                max(
+                    0.0005,
+                    float(scene.get(addon.STUDIO_SCALE_PROPERTY, 1.0))
+                    * 5.0e-4,
+                ),
+            ),
+        ),
+        "seam stabilizer data-transfer profile changed: "
+        + repr(
+            {
+                "type": modifier.type,
+                "object_transform": modifier.use_object_transform,
+                "loop_data": modifier.use_loop_data,
+                "loop_types": set(modifier.data_types_loops),
+                "mapping": modifier.loop_mapping,
+                "mix": modifier.mix_mode,
+                "factor": modifier.mix_factor,
+                "use_max": modifier.use_max_distance,
+                "distance": modifier.max_distance,
+            }
+        ),
+    )
+    group = target.vertex_groups.get(modifier.vertex_group)
+    require(group is not None, "seam stabilizer lost its target vertex group")
+    members = set(addon._vertex_group_members(target, group))
+    require(
+        members == fixture["target_ring"],
+        "seam stabilizer changed normals outside the verified boundary ring",
+    )
+    armature_index = target.modifiers.find("Armature")
+    seam_index = target.modifiers.find(modifier.name)
+    require(
+        seam_index > armature_index >= 0,
+        "seam stabilizer is not evaluated after the Armature",
+    )
+    require(
+        corner_normal_signature(fixture["source"].data)
+        == fixture["source_normals"]
+        and corner_normal_signature(fixture["target"].data)
+        == fixture["target_normals"],
+        "seam stabilizer rewrote authored mesh normals",
+    )
+    for negative in (
+        fixture["static_source"],
+        fixture["static_target"],
+        fixture["clothes_source"],
+        fixture["clothes_target"],
+    ):
+        require(
+            addon.PERFECT_SEAM_OWNER_PROPERTY not in negative
+            and not any(
+                modifier.name.startswith(addon.PERFECT_SEAM_MODIFIER_PREFIX)
+                for modifier in negative.modifiers
+            ),
+            f"seam stabilizer touched excluded object {negative.name}",
+        )
+    require(
+        corner_normal_signature(fixture["static_source"].data)
+        == fixture["static_source_normals"]
+        and corner_normal_signature(fixture["static_target"].data)
+        == fixture["static_target_normals"],
+        "static authored seam normals changed",
+    )
+
+    if visible:
+        bpy.context.view_layer.update()
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        depsgraph.update()
+        source_snapshot = addon._seam_boundary_snapshot(
+            bpy.context, fixture["source"]
+        )
+        target_snapshot = addon._seam_boundary_snapshot(
+            bpy.context, fixture["target"]
+        )
+        matches = addon._reciprocal_seam_matches(
+            source_snapshot,
+            target_snapshot,
+            1.0e-5,
+        )
+        angles = [
+            addon._angle_between(
+                source_snapshot["posed_normals"][source_index],
+                target_snapshot["posed_normals"][target_index],
+            )
+            for source_index, target_index, _distance in matches
+        ]
+        require(
+            len(angles) == 8 and max(angles) < math.radians(0.1),
+            "seam stabilizer did not align the evaluated boundary normals",
+        )
+
+
 def verify_v2_profile(addon, scene, lights, mode, center, scale) -> None:
     profile = addon.CYCLES_V2_LIGHT_PROFILES[mode]
     target = center + addon.Vector(
@@ -288,6 +703,49 @@ def verify_perfect_profile(addon, scene, lights, beauty_values) -> None:
             require(close(actual, expected), f"Perfect Lab changed Cycles {attribute}")
         else:
             require(actual == expected, f"Perfect Lab changed Cycles {attribute}")
+
+
+def verify_face_focus(addon, scene, receiver, *, visible=True, accurate=False) -> None:
+    lights = addon._face_focus_lights(scene)
+    require(len(lights) == 1, "Perfect Final did not keep exactly one face-focus light")
+    light = lights[0]
+    profile = addon.PERFECT_FACE_FOCUS_PROFILE
+    scale = float(scene.get(addon.STUDIO_SCALE_PROPERTY, 0.0))
+    require(
+        light.get(addon.STUDIO_COMPONENT_PROPERTY)
+        == addon.STUDIO_FACE_FOCUS_COMPONENT,
+        "face-focus light is missing its ownership tag",
+    )
+    require(
+        getattr(light.light_linking, "receiver_collection", None) == receiver,
+        "face-focus light is not linked exclusively to the Face collection",
+    )
+    require(
+        bool(light.hide_render) != visible and bool(light.hide_viewport) != visible,
+        "face-focus light visibility does not match the selected render mode",
+    )
+    require(
+        light.data.type == "AREA"
+        and light.data.shape == "RECTANGLE"
+        and not bool(light.data.use_shadow)
+        and close(light.data.energy, profile["energy"] * scale * scale)
+        and close(light.data.size, profile["size"] * scale)
+        and close(light.data.size_y, profile["size_y"] * scale),
+        "face-focus softbox profile changed",
+    )
+    require(
+        close(light.data.diffuse_factor, profile["diffuse_factor"])
+        and close(light.data.specular_factor, profile["specular_factor"]),
+        "face-focus diffuse or catchlight balance changed",
+    )
+    expected_color = (1.0, 1.0, 1.0) if accurate else profile["color"]
+    require(
+        all(
+            close(value, wanted)
+            for value, wanted in zip(light.data.color, expected_color)
+        ),
+        "face-focus softbox color does not match the color preset",
+    )
 
 
 class _RestrictedData:
@@ -405,6 +863,14 @@ def main() -> None:
         face, face_principled, _ = create_material_fixture(
             scene, "Eligible Face", "skin.shpk", "GetMaterialValueFace", 0.27
         )
+        face_receiver = bpy.data.collections.new("Face - Test Fixture")
+        face_receiver[addon.PART_CATEGORY_PROPERTY] = "Face"
+        scene.collection.children.link(face_receiver)
+        face_object = bpy.data.objects["Eligible Face Object"]
+        scene.collection.objects.unlink(face_object)
+        face_receiver.objects.link(face_object)
+        seam_fixture = create_seam_fixture(scene, addon)
+        verify_seam_fixture_preconditions(addon, seam_fixture)
         body, body_principled, _ = create_material_fixture(
             scene, "Body Skin", "skin.shpk", "GetMaterialValueBody", 0.33
         )
@@ -728,6 +1194,13 @@ def main() -> None:
             "Perfect Lab did not protect the previous Cycles settings",
         )
         verify_perfect_profile(addon, scene, lights, beauty_values)
+        verify_face_focus(addon, scene, face_receiver)
+        verify_seam_stabilizer(addon, scene, seam_fixture)
+        addon._apply_render_quality(
+            bpy.context, addon.PERFECT_RENDER_MODE, switch_viewport=False
+        )
+        verify_face_focus(addon, scene, face_receiver)
+        verify_seam_stabilizer(addon, scene, seam_fixture)
         for role, light in lights.items():
             baseline = perfect_transforms[role]
             require(
@@ -757,6 +1230,7 @@ def main() -> None:
         )
 
         scene.xivblend_color_preset = "ACCURATE"
+        verify_face_focus(addon, scene, face_receiver, accurate=True)
         require(
             all(
                 all(close(channel, 1.0) for channel in light.data.color)
@@ -765,6 +1239,7 @@ def main() -> None:
             "Accurate Perfect Lab lights are not neutral",
         )
         scene.xivblend_color_preset = "BEAUTY"
+        verify_face_focus(addon, scene, face_receiver)
         verify_perfect_profile(addon, scene, lights, beauty_values)
         for role, light in lights.items():
             require(
@@ -778,6 +1253,13 @@ def main() -> None:
             )
 
         scene.xivblend_render_quality = "PREVIEW"
+        verify_face_focus(addon, scene, face_receiver, visible=False)
+        verify_seam_stabilizer(
+            addon,
+            scene,
+            seam_fixture,
+            visible=False,
+        )
         require(
             not bool(scene.get(addon.PERFECT_CYCLES_ACTIVE_PROPERTY, False)),
             "Preview left Perfect Lab's Cycles override active",
@@ -1059,6 +1541,14 @@ def main() -> None:
             verify_perfect_profile(
                 addon, scene, perfect_lights, beauty_values
             )
+            reopened_face_receiver = bpy.data.collections["Face - Test Fixture"]
+            verify_face_focus(addon, scene, reopened_face_receiver)
+            reopened_seam_fixture = resolve_seam_fixture(seam_fixture)
+            verify_seam_stabilizer(
+                addon,
+                scene,
+                reopened_seam_fixture,
+            )
             require(
                 close(reopened_socket.default_value, 0.19)
                 and not bool(
@@ -1089,6 +1579,14 @@ def main() -> None:
             verify_perfect_profile(
                 addon, scene, perfect_lights, beauty_values
             )
+            reopened_face_receiver = bpy.data.collections["Face - Test Fixture"]
+            verify_face_focus(addon, scene, reopened_face_receiver)
+            reopened_seam_fixture = resolve_seam_fixture(seam_fixture)
+            verify_seam_stabilizer(
+                addon,
+                scene,
+                reopened_seam_fixture,
+            )
             require(
                 close(reopened_socket.default_value, 0.19)
                 and not bool(
@@ -1097,6 +1595,15 @@ def main() -> None:
                 "Perfect Lab reload mutated the authored face material",
             )
             scene.xivblend_render_quality = "PREVIEW"
+            verify_face_focus(
+                addon, scene, reopened_face_receiver, visible=False
+            )
+            verify_seam_stabilizer(
+                addon,
+                scene,
+                reopened_seam_fixture,
+                visible=False,
+            )
             for attribute, expected in perfect_saved_baseline.items():
                 actual = getattr(scene.cycles, attribute)
                 require(
@@ -1154,6 +1661,13 @@ def main() -> None:
             close(actual, expected) if isinstance(expected, float) else actual == expected,
             f"unregister did not restore pre-Perfect Cycles {attribute}",
         )
+    require(
+        all(
+            light.hide_render and light.hide_viewport
+            for light in addon._face_focus_lights(unregister_scene)
+        ),
+        "unregister left the face-focus light active",
+    )
 
     require(
         not hasattr(bpy.types.Scene, "xivblend_render_quality"),

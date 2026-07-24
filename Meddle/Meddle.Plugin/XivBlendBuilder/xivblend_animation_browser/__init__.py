@@ -9,13 +9,14 @@ pose and remove those Actions before Blender writes a .blend file.
 bl_info = {
     "name": "XivBlend Animation Browser",
     "author": "XivBlend contributors",
-    "version": (0, 9, 0),
+    "version": (0, 9, 1),
     "blender": (5, 0, 0),
     "location": "3D View > Sidebar > XivBlend",
     "description": "Browse FFXIV player emotes and frame portrait renders",
     "category": "Animation",
 }
 
+from collections import Counter
 import json
 import hashlib
 import importlib
@@ -32,6 +33,7 @@ from bpy.app.handlers import persistent
 from bpy.props import EnumProperty, IntProperty, StringProperty
 from bpy.types import Menu, Operator, Panel
 from mathutils import Euler, Matrix, Vector
+from mathutils.kdtree import KDTree
 
 try:
     import bpy.utils.previews as _previews
@@ -72,10 +74,26 @@ MAX_PROP_CACHE_FILE_BYTES = 512 * 1024 * 1024
 MAX_PROP_CACHE_TOTAL_BYTES = 8 * 1024 * 1024 * 1024
 STUDIO_BACKDROP_COMPONENT = "studio_backdrop"
 STUDIO_LIGHT_COMPONENT = "studio_light"
+STUDIO_FACE_FOCUS_COMPONENT = "studio_face_focus"
 STUDIO_WORLD_COMPONENT = "studio_world"
 STUDIO_BACKGROUND_RAMP = "XivBlend Background Gradient"
 STUDIO_CENTER_PROPERTY = "xivblend_studio_center"
 STUDIO_SCALE_PROPERTY = "xivblend_studio_scale"
+PART_CATEGORY_PROPERTY = "xivblend_part_category"
+FACE_FOCUS_LIGHT_NAME = "XivBlend Face Focus (Eye Softbox)"
+PERFECT_SEAM_OWNER_PROPERTY = "xivblend_perfect_seam_stabilizer_v1"
+PERFECT_SEAM_MODIFIER_PREFIX = "XivBlend Perfect Seam | "
+PERFECT_SEAM_GROUP_PREFIX = "XivBlend Perfect Seam Ring | "
+PERFECT_SEAM_CATEGORIES = frozenset({"legs"})
+PERFECT_SEAM_MIN_VERTICES = 8
+PERFECT_SEAM_MIN_EDGES = 6
+PERFECT_SEAM_REST_MAX_ANGLE = math.radians(2.0)
+PERFECT_SEAM_POSED_MAX_ANGLE = math.radians(12.0)
+PERFECT_SEAM_POSED_P95_ANGLE = math.radians(10.0)
+PERFECT_SEAM_MIN_MISMATCH = math.radians(0.25)
+PERFECT_SEAM_MIN_P95_INCREASE = math.radians(0.25)
+PERFECT_SEAM_MIN_MAX_INCREASE = math.radians(0.25)
+PERFECT_SEAM_WEIGHT_TOLERANCE = 1.0e-5
 LEGACY_STUDIO_LIGHT_PREFIXES = (
     "Key Light (Warm Softbox)",
     "Fill Light (Cool Softbox)",
@@ -263,7 +281,10 @@ PERFECT_RENDER_MODE = "PERFECT"
 # exported studio positions, colors, and softbox character.
 PERFECT_LIGHT_PROFILE = {
     "key": {
-        "energy": 0.45,
+        # A little less broad frontal energy keeps pale/sheered garments from
+        # reading as flat white and also lowers accessory competition. The
+        # face-only softbox below restores eye and mouth readability.
+        "energy": 0.40,
         "size": 0.82,
         "size_y": 0.82,
         "spread": 1.0,
@@ -286,6 +307,24 @@ PERFECT_LIGHT_PROFILE = {
 }
 PERFECT_WORLD_STRENGTH_SCALE = 0.20
 PERFECT_EXPOSURE = -0.40
+# A separate, Light-Linked photographic softbox lifts the authored dark irises
+# and mouth from near-black without raising the white shirt, body, or red patch.
+# Values are normalized to the exported character scale; the receiver remains
+# the existing semantic Face collection so no mesh or material graph is edited.
+PERFECT_FACE_FOCUS_PROFILE = {
+    # Real-export A/Bs showed 1.25 flattened the face. 0.50 reveals both dark
+    # irises and the mouth while retaining the original cheek/nose modelling.
+    "energy": 0.50,
+    "distance": 0.50,
+    "camera_right": 0.11,
+    "camera_up": 0.12,
+    "size": 0.22,
+    "size_y": 0.15,
+    "spread": math.radians(72.0),
+    "diffuse_factor": 0.62,
+    "specular_factor": 1.0,
+    "color": (1.0, 0.92, 0.85),
+}
 PERFECT_CYCLES_SETTINGS = {
     "samples": 512,
     "preview_samples": 32,
@@ -3151,6 +3190,920 @@ def _studio_lights(scene):
     ]
 
 
+def _face_focus_lights(scene):
+    return [
+        obj
+        for obj in scene.objects
+        if obj.type == "LIGHT"
+        and obj.get(STUDIO_COMPONENT_PROPERTY) == STUDIO_FACE_FOCUS_COMPONENT
+    ]
+
+
+def _scene_collections(scene):
+    collections = []
+    pending = [scene.collection]
+    seen = set()
+    while pending:
+        collection = pending.pop()
+        if collection in seen:
+            continue
+        seen.add(collection)
+        collections.append(collection)
+        pending.extend(collection.children)
+    return collections
+
+
+def _face_receiver_collection(scene):
+    candidates = []
+    for collection in _scene_collections(scene):
+        category = str(collection.get(PART_CATEGORY_PROPERTY, "")).casefold()
+        named_face = str(collection.name).casefold().startswith("face - ")
+        if category != "face" and not named_face:
+            continue
+        visible_polygons = 0
+        for obj in collection.all_objects:
+            if (
+                obj.type == "MESH"
+                and scene.objects.get(obj.name) is obj
+                and not bool(obj.hide_render)
+            ):
+                try:
+                    visible_polygons += len(obj.data.polygons)
+                except (AttributeError, ReferenceError):
+                    continue
+        candidates.append((category == "face", visible_polygons, collection.name, collection))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda item: (item[0], item[1], item[2]))[-1]
+
+
+def _face_focus_light(scene, *, create):
+    lights = sorted(_face_focus_lights(scene), key=lambda item: item.name)
+    if lights:
+        primary = lights[0]
+        for duplicate in lights[1:]:
+            duplicate.hide_render = True
+            duplicate.hide_viewport = True
+        return primary
+    if not create:
+        return None
+
+    data = bpy.data.lights.new(FACE_FOCUS_LIGHT_NAME, type="AREA")
+    light = bpy.data.objects.new(FACE_FOCUS_LIGHT_NAME, data)
+    setup = next(
+        (
+            collection
+            for collection in _scene_collections(scene)
+            if collection.name == SCENE_SETUP_COLLECTION
+        ),
+        scene.collection,
+    )
+    setup.objects.link(light)
+    light[STUDIO_COMPONENT_PROPERTY] = STUDIO_FACE_FOCUS_COMPONENT
+    return light
+
+
+def _set_face_focus_color(scene, preset=None):
+    if preset is None:
+        preset = str(
+            getattr(
+                scene,
+                "xivblend_color_preset",
+                scene.get("xivblend_color_preset", "BEAUTY"),
+            )
+        )
+    color = (
+        (1.0, 1.0, 1.0)
+        if preset == "ACCURATE"
+        else PERFECT_FACE_FOCUS_PROFILE["color"]
+    )
+    for light in _face_focus_lights(scene):
+        light.data.color = color
+
+
+def _disable_face_focus(scene):
+    for light in _face_focus_lights(scene):
+        light.hide_render = True
+        light.hide_viewport = True
+
+
+def _configure_perfect_face_focus(context):
+    """Add real catchlights and readable shadow detail without touching shaders."""
+
+    scene = context.scene
+    receiver = _face_receiver_collection(scene)
+    if receiver is None:
+        _disable_face_focus(scene)
+        return False
+
+    light = _face_focus_light(scene, create=True)
+    linking = getattr(light, "light_linking", None)
+    if linking is None:
+        _disable_face_focus(scene)
+        return False
+    try:
+        linking.receiver_collection = receiver
+    except (AttributeError, ReferenceError, RuntimeError, TypeError):
+        _disable_face_focus(scene)
+        return False
+
+    meshes = [
+        obj
+        for obj in receiver.all_objects
+        if (
+            obj.type == "MESH"
+            and scene.objects.get(obj.name) is obj
+            and not bool(obj.hide_render)
+        )
+    ]
+    try:
+        points = _evaluated_bound_points(context, meshes)
+        camera = _render_camera(scene)
+    except (AttributeError, ClipError, ReferenceError, RuntimeError, ValueError):
+        _disable_face_focus(scene)
+        return False
+
+    minimum = Vector(
+        tuple(min(point[axis] for point in points) for axis in range(3))
+    )
+    maximum = Vector(
+        tuple(max(point[axis] for point in points) for axis in range(3))
+    )
+    target = (minimum + maximum) * 0.5
+    scale = _stored_float(scene, STUDIO_SCALE_PROPERTY, 0.0)
+    if not math.isfinite(scale) or scale <= 1.0e-6:
+        scale = max((maximum - minimum).length * 3.0, 0.1)
+
+    camera_rotation = camera.matrix_world.to_quaternion()
+    camera_right = camera_rotation @ Vector((1.0, 0.0, 0.0))
+    camera_up = camera_rotation @ Vector((0.0, 1.0, 0.0))
+    toward_camera = camera.location - target
+    if toward_camera.length_squared <= 1.0e-12:
+        _disable_face_focus(scene)
+        return False
+    toward_camera.normalize()
+
+    profile = PERFECT_FACE_FOCUS_PROFILE
+    light.location = (
+        target
+        + toward_camera * float(profile["distance"]) * scale
+        + camera_right * float(profile["camera_right"]) * scale
+        + camera_up * float(profile["camera_up"]) * scale
+    )
+    _aim_light(light, target)
+    data = light.data
+    data.type = "AREA"
+    data.normalize = True
+    data.shape = "RECTANGLE"
+    data.energy = float(profile["energy"]) * scale * scale
+    data.size = float(profile["size"]) * scale
+    data.size_y = float(profile["size_y"]) * scale
+    data.spread = float(profile["spread"])
+    data.use_shadow = False
+    _set_if_present(data, "diffuse_factor", profile["diffuse_factor"])
+    _set_if_present(data, "specular_factor", profile["specular_factor"])
+    _set_if_present(data, "transmission_factor", 0.0)
+    _set_if_present(data, "volume_factor", 0.0)
+    _set_face_focus_color(scene)
+    light.hide_render = False
+    light.hide_viewport = False
+    return True
+
+
+def _apply_face_focus(context, mode):
+    if mode == PERFECT_RENDER_MODE:
+        return _configure_perfect_face_focus(context)
+    _disable_face_focus(context.scene)
+    return False
+
+
+def _seam_owner_state(obj):
+    raw = obj.get(PERFECT_SEAM_OWNER_PROPERTY, "")
+    try:
+        state = json.loads(str(raw))
+    except (TypeError, ValueError):
+        return {"version": 1, "links": {}}
+    if not isinstance(state, dict) or state.get("version") != 1:
+        return {"version": 1, "links": {}}
+    links = state.get("links", {})
+    if not isinstance(links, dict):
+        links = {}
+    return {"version": 1, "links": links}
+
+
+def _write_seam_owner_state(obj, state):
+    obj[PERFECT_SEAM_OWNER_PROPERTY] = json.dumps(
+        {"version": 1, "links": state.get("links", {})},
+        ensure_ascii=True,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+
+
+def _owned_seam_modifiers(scene):
+    for obj in scene.objects:
+        if obj.type != "MESH" or PERFECT_SEAM_OWNER_PROPERTY not in obj:
+            continue
+        state = _seam_owner_state(obj)
+        for record in state["links"].values():
+            if not isinstance(record, dict):
+                continue
+            name = str(record.get("modifier", ""))
+            modifier = obj.modifiers.get(name)
+            if (
+                modifier is not None
+                and modifier.type == "DATA_TRANSFER"
+                and name.startswith(PERFECT_SEAM_MODIFIER_PREFIX)
+            ):
+                yield obj, modifier
+
+
+def _disable_perfect_seams(scene):
+    for _obj, modifier in _owned_seam_modifiers(scene):
+        modifier.show_viewport = False
+        modifier.show_render = False
+
+
+def _seam_part_collection(obj):
+    candidates = [
+        collection
+        for collection in obj.users_collection
+        if str(collection.get(PART_CATEGORY_PROPERTY, "")).casefold()
+        in PERFECT_SEAM_CATEGORIES
+    ]
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _seam_armature(obj):
+    modifiers = [
+        modifier
+        for modifier in obj.modifiers
+        if modifier.type == "ARMATURE" and modifier.object is not None
+    ]
+    return modifiers[0].object if len(modifiers) == 1 else None
+
+
+def _seam_materials(obj):
+    materials = tuple(slot.material for slot in obj.material_slots)
+    if not materials or any(material is None for material in materials):
+        return None
+    if any(
+        str(material.get("ShaderPackage", "")).casefold() != "skin.shpk"
+        for material in materials
+    ):
+        return None
+    return materials
+
+
+def _seam_object_signature(scene, obj):
+    if (
+        obj.type != "MESH"
+        or scene.objects.get(obj.name) is not obj
+        or obj.hide_render
+        or obj.library is not None
+        or obj.data.library is not None
+        or not bool(getattr(obj.data, "has_custom_normals", False))
+    ):
+        return None
+    collection = _seam_part_collection(obj)
+    armature = _seam_armature(obj)
+    materials = _seam_materials(obj)
+    game_path = str(obj.data.get("modelGamePath", "")).strip().replace("\\", "/")
+    if collection is None or armature is None or materials is None or not game_path:
+        return None
+    return collection, armature, materials, game_path.casefold()
+
+
+def _averaged_corner_normals(mesh):
+    sums = [Vector((0.0, 0.0, 0.0)) for _vertex in mesh.vertices]
+    counts = [0 for _vertex in mesh.vertices]
+    try:
+        corner_normals = mesh.corner_normals
+        for loop in mesh.loops:
+            normal = corner_normals[loop.index].vector
+            sums[loop.vertex_index] += normal
+            counts[loop.vertex_index] += 1
+    except (AttributeError, IndexError, ReferenceError, RuntimeError):
+        counts = [0 for _vertex in mesh.vertices]
+    result = []
+    for vertex, total, count in zip(mesh.vertices, sums, counts):
+        normal = total / count if count else Vector(vertex.normal)
+        if normal.length_squared <= 1.0e-20:
+            normal = Vector(vertex.normal)
+        result.append(normal.normalized())
+    return result
+
+
+def _seam_boundary_snapshot(context, obj):
+    depsgraph = context.evaluated_depsgraph_get()
+    evaluated = obj.evaluated_get(depsgraph)
+    mesh = None
+    try:
+        mesh = evaluated.to_mesh(
+            preserve_all_data_layers=True,
+            depsgraph=depsgraph,
+        )
+        # Vertex groups address the original topology. Skip any user stack that
+        # changes it instead of guessing which evaluated vertices are safe.
+        if (
+            len(mesh.vertices) != len(obj.data.vertices)
+            or len(mesh.edges) != len(obj.data.edges)
+            or len(mesh.polygons) != len(obj.data.polygons)
+        ):
+            return None
+
+        edge_use = Counter(
+            tuple(sorted(edge))
+            for polygon in mesh.polygons
+            for edge in polygon.edge_keys
+        )
+        boundary_edges = tuple(
+            edge for edge, count in edge_use.items() if count == 1
+        )
+        boundary_vertices = frozenset(
+            vertex for edge in boundary_edges for vertex in edge
+        )
+        if not boundary_vertices:
+            return None
+
+        evaluated_normal_matrix = (
+            evaluated.matrix_world.to_3x3().inverted_safe().transposed()
+        )
+        evaluated_normals = _averaged_corner_normals(mesh)
+        positions = tuple(
+            evaluated.matrix_world @ vertex.co for vertex in mesh.vertices
+        )
+        boundary_vertex_list = tuple(sorted(boundary_vertices))
+        boundary_tree = KDTree(len(boundary_vertex_list))
+        for kd_index, vertex_index in enumerate(boundary_vertex_list):
+            boundary_tree.insert(positions[vertex_index], kd_index)
+        boundary_tree.balance()
+        boundary_minimum = tuple(
+            min(positions[vertex_index][axis] for vertex_index in boundary_vertex_list)
+            for axis in range(3)
+        )
+        boundary_maximum = tuple(
+            max(positions[vertex_index][axis] for vertex_index in boundary_vertex_list)
+            for axis in range(3)
+        )
+        posed_normals = tuple(
+            (evaluated_normal_matrix @ normal).normalized()
+            for normal in evaluated_normals
+        )
+
+        rest_normal_matrix = (
+            obj.matrix_world.to_3x3().inverted_safe().transposed()
+        )
+        rest_normals = tuple(
+            (rest_normal_matrix @ normal).normalized()
+            for normal in _averaged_corner_normals(obj.data)
+        )
+        return {
+            "positions": positions,
+            "posed_normals": posed_normals,
+            "rest_normals": rest_normals,
+            "boundary_vertices": boundary_vertices,
+            "boundary_vertex_list": boundary_vertex_list,
+            "boundary_edges": boundary_edges,
+            "boundary_tree": boundary_tree,
+            "boundary_bounds": (boundary_minimum, boundary_maximum),
+        }
+    except (AttributeError, ReferenceError, RuntimeError, ValueError):
+        return None
+    finally:
+        if mesh is not None:
+            evaluated.to_mesh_clear()
+
+
+def _nearest_boundary_map(source_snapshot, target_snapshot, tolerance):
+    source_vertices = source_snapshot.get("boundary_vertex_list")
+    if source_vertices is None:
+        source_vertices = tuple(sorted(source_snapshot["boundary_vertices"]))
+    if not source_vertices:
+        return {}
+    tree = source_snapshot.get("boundary_tree")
+    if tree is None:
+        tree = KDTree(len(source_vertices))
+        for kd_index, vertex_index in enumerate(source_vertices):
+            tree.insert(source_snapshot["positions"][vertex_index], kd_index)
+        tree.balance()
+        source_snapshot["boundary_tree"] = tree
+    result = {}
+    target_vertices = target_snapshot.get("boundary_vertex_list")
+    if target_vertices is None:
+        target_vertices = tuple(sorted(target_snapshot["boundary_vertices"]))
+    for vertex_index in target_vertices:
+        _position, kd_index, distance = tree.find(
+            target_snapshot["positions"][vertex_index]
+        )
+        if distance <= tolerance:
+            result[vertex_index] = (source_vertices[kd_index], float(distance))
+    return result
+
+
+def _reciprocal_seam_matches(left, right, tolerance):
+    left_to_right = _nearest_boundary_map(right, left, tolerance)
+    right_to_left = _nearest_boundary_map(left, right, tolerance)
+    matches = []
+    covered_left = set()
+    covered_right = set()
+    for left_vertex, (right_vertex, distance) in sorted(left_to_right.items()):
+        reverse = right_to_left.get(right_vertex)
+        if reverse is None or reverse[0] != left_vertex:
+            continue
+        matches.append((left_vertex, right_vertex, distance))
+        covered_left.add(left_vertex)
+        covered_right.add(right_vertex)
+
+    # glTF skin boundaries can duplicate one position for multiple UV/corner
+    # loops. KD trees choose only one duplicate as the reciprocal winner, but
+    # every coincident duplicate needs the same seam-only transfer. Add the
+    # remaining zero-distance partners in both directions; the later material,
+    # rest-normal, bone-weight and connected-edge guards still reject contacts.
+    for left_vertex, (right_vertex, distance) in sorted(left_to_right.items()):
+        if left_vertex in covered_left:
+            continue
+        matches.append((left_vertex, right_vertex, distance))
+        covered_left.add(left_vertex)
+        covered_right.add(right_vertex)
+    for right_vertex, (left_vertex, distance) in sorted(right_to_left.items()):
+        if right_vertex in covered_right:
+            continue
+        matches.append((left_vertex, right_vertex, distance))
+        covered_left.add(left_vertex)
+        covered_right.add(right_vertex)
+    return matches
+
+
+def _vertex_weight_signature(obj, vertex_index):
+    result = {}
+    try:
+        groups = obj.data.vertices[vertex_index].groups
+        for item in groups:
+            weight = float(item.weight)
+            if weight <= PERFECT_SEAM_WEIGHT_TOLERANCE:
+                continue
+            group = obj.vertex_groups[item.group]
+            if group.name.startswith(PERFECT_SEAM_GROUP_PREFIX):
+                continue
+            result[group.name] = weight
+    except (AttributeError, IndexError, ReferenceError, RuntimeError):
+        return None
+    return result
+
+
+def _matching_vertex_weights(left, left_index, right, right_index):
+    left_weights = _vertex_weight_signature(left, left_index)
+    right_weights = _vertex_weight_signature(right, right_index)
+    if not left_weights or not right_weights:
+        return False
+    if set(left_weights) != set(right_weights):
+        return False
+    return all(
+        abs(left_weights[name] - right_weights[name])
+        <= PERFECT_SEAM_WEIGHT_TOLERANCE
+        for name in left_weights
+    )
+
+
+def _angle_between(left, right):
+    return left.angle(right, math.pi)
+
+
+def _seam_interface(left, right, left_snapshot, right_snapshot, tolerance):
+    matches = _reciprocal_seam_matches(
+        left_snapshot,
+        right_snapshot,
+        tolerance,
+    )
+    if len(matches) < PERFECT_SEAM_MIN_VERTICES:
+        return None
+    left_matched = {item[0] for item in matches}
+    right_matched = {item[1] for item in matches}
+    left_edges = sum(
+        1
+        for edge in left_snapshot["boundary_edges"]
+        if edge[0] in left_matched and edge[1] in left_matched
+    )
+    right_edges = sum(
+        1
+        for edge in right_snapshot["boundary_edges"]
+        if edge[0] in right_matched and edge[1] in right_matched
+    )
+    if min(left_edges, right_edges) < PERFECT_SEAM_MIN_EDGES:
+        return None
+    if not all(
+        _matching_vertex_weights(left, left_index, right, right_index)
+        for left_index, right_index, _distance in matches
+    ):
+        return None
+
+    rest_angles = sorted(
+        _angle_between(
+            left_snapshot["rest_normals"][left_index],
+            right_snapshot["rest_normals"][right_index],
+        )
+        for left_index, right_index, _distance in matches
+    )
+    if rest_angles[-1] > PERFECT_SEAM_REST_MAX_ANGLE:
+        return None
+    rest_p95_index = min(
+        len(rest_angles) - 1,
+        int(round((len(rest_angles) - 1) * 0.95)),
+    )
+
+    posed_angles = sorted(
+        _angle_between(
+            left_snapshot["posed_normals"][left_index],
+            right_snapshot["posed_normals"][right_index],
+        )
+        for left_index, right_index, _distance in matches
+    )
+    p95_index = min(
+        len(posed_angles) - 1,
+        int(round((len(posed_angles) - 1) * 0.95)),
+    )
+    if (
+        posed_angles[-1] < PERFECT_SEAM_MIN_MISMATCH
+        or posed_angles[-1] > PERFECT_SEAM_POSED_MAX_ANGLE
+        or posed_angles[p95_index] > PERFECT_SEAM_POSED_P95_ANGLE
+        or (
+            posed_angles[p95_index] - rest_angles[rest_p95_index]
+            < PERFECT_SEAM_MIN_P95_INCREASE
+        )
+        or (
+            posed_angles[-1] - rest_angles[-1]
+            < PERFECT_SEAM_MIN_MAX_INCREASE
+        )
+    ):
+        return None
+    return matches
+
+
+def _seam_object_rank(obj):
+    return (
+        len(obj.data.polygons),
+        len(obj.data.vertices),
+        obj.name.casefold(),
+    )
+
+
+def _seam_compatibility_key(signature):
+    _collection, armature, materials, game_path = signature
+    return (
+        int(armature.as_pointer()),
+        tuple(int(material.as_pointer()) for material in materials),
+        game_path,
+    )
+
+
+def _seam_bounds_overlap(left_snapshot, right_snapshot, tolerance):
+    left_bounds = left_snapshot.get("boundary_bounds")
+    right_bounds = right_snapshot.get("boundary_bounds")
+    if left_bounds is None or right_bounds is None:
+        return True
+    left_minimum, left_maximum = left_bounds
+    right_minimum, right_maximum = right_bounds
+    return all(
+        left_minimum[axis] <= right_maximum[axis] + tolerance
+        and right_minimum[axis] <= left_maximum[axis] + tolerance
+        for axis in range(3)
+    )
+
+
+def _seam_spatial_candidate_pairs(objects, snapshots, tolerance):
+    """Return only object pairs whose boundary cells can contain a seam."""
+
+    ordered = sorted(objects, key=lambda obj: obj.name.casefold())
+    cell_size = max(float(tolerance) * 2.0, 1.0e-12)
+    buckets = {}
+    pairs = set()
+    for right_index, right in enumerate(ordered):
+        snapshot = snapshots.get(right)
+        if snapshot is None:
+            continue
+        vertices = snapshot.get("boundary_vertex_list")
+        if vertices is None:
+            vertices = tuple(sorted(snapshot["boundary_vertices"]))
+        cells = {
+            tuple(
+                math.floor(
+                    float(snapshot["positions"][vertex_index][axis]) / cell_size
+                )
+                for axis in range(3)
+            )
+            for vertex_index in vertices
+        }
+        possible_left = set()
+        for x, y, z in cells:
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dz in (-1, 0, 1):
+                        possible_left.update(
+                            buckets.get((x + dx, y + dy, z + dz), ())
+                        )
+        for left_index in possible_left:
+            left = ordered[left_index]
+            if _seam_bounds_overlap(
+                snapshots[left],
+                snapshot,
+                tolerance,
+            ):
+                pairs.add((left_index, right_index))
+        for cell in cells:
+            buckets.setdefault(cell, set()).add(right_index)
+    return [(ordered[left], ordered[right]) for left, right in sorted(pairs)]
+
+
+def _seam_link_key(source, target):
+    game_path = str(target.data.get("modelGamePath", "")).replace("\\", "/")
+    digest = hashlib.sha256(
+        f"{source.name}\0{target.name}\0{game_path}".encode(
+            "utf-8",
+            errors="replace",
+        )
+    ).hexdigest()[:12]
+    return digest
+
+
+def _vertex_group_members(obj, group):
+    result = {}
+    for vertex in obj.data.vertices:
+        for membership in vertex.groups:
+            if membership.group == group.index:
+                result[vertex.index] = float(membership.weight)
+                break
+    return result
+
+
+def _configure_owned_seam_group(target, group, vertex_indices):
+    wanted = set(vertex_indices)
+    current = _vertex_group_members(target, group)
+    if set(current) == wanted and all(
+        abs(weight - 1.0) <= PERFECT_SEAM_WEIGHT_TOLERANCE
+        for weight in current.values()
+    ):
+        return
+    if current:
+        group.remove(sorted(current))
+    group.add(sorted(wanted), 1.0, "REPLACE")
+
+
+def _ensure_perfect_seam_link(source, target, target_indices, scale):
+    key = _seam_link_key(source, target)
+    state = _seam_owner_state(target)
+    record = state["links"].get(key, {})
+    modifier = None
+    group = None
+    if isinstance(record, dict):
+        modifier_name = str(record.get("modifier", ""))
+        group_name = str(record.get("group", ""))
+        modifier = target.modifiers.get(modifier_name)
+        group = target.vertex_groups.get(group_name)
+        if (
+            modifier is None
+            or modifier.type != "DATA_TRANSFER"
+            or not modifier_name.startswith(PERFECT_SEAM_MODIFIER_PREFIX)
+        ):
+            modifier = None
+
+    if group is None:
+        group = target.vertex_groups.new(
+            name=f"{PERFECT_SEAM_GROUP_PREFIX}{key}"
+        )
+    _configure_owned_seam_group(target, group, target_indices)
+
+    if modifier is None:
+        modifier = target.modifiers.new(
+            name=f"{PERFECT_SEAM_MODIFIER_PREFIX}{key}",
+            type="DATA_TRANSFER",
+        )
+    modifier.object = source
+    modifier.use_object_transform = True
+    modifier.use_loop_data = True
+    modifier.data_types_loops = {"CUSTOM_NORMAL"}
+    modifier.loop_mapping = "POLYINTERP_NEAREST"
+    modifier.mix_mode = "REPLACE"
+    modifier.mix_factor = 1.0
+    modifier.vertex_group = group.name
+    modifier.use_max_distance = True
+    modifier.max_distance = min(0.001, max(0.0005, scale * 5.0e-4))
+    modifier.show_in_editmode = False
+    modifier.show_on_cage = False
+    modifier.show_expanded = False
+    modifier.show_viewport = True
+    modifier.show_render = True
+
+    # Creation puts it last. Repair only our own modifier if a saved file has
+    # moved it ahead of the Armature; never reorder an artist's modifiers.
+    armature_indices = [
+        index
+        for index, candidate in enumerate(target.modifiers)
+        if candidate.type == "ARMATURE"
+    ]
+    modifier_index = target.modifiers.find(modifier.name)
+    if armature_indices and modifier_index <= max(armature_indices):
+        target.modifiers.move(modifier_index, len(target.modifiers) - 1)
+
+    state["links"][key] = {
+        "modifier": modifier.name,
+        "group": group.name,
+        "source": source.name,
+    }
+    _write_seam_owner_state(target, state)
+    return modifier
+
+
+def _stored_seam_link_is_safe(context, target, modifier, tolerance):
+    source = modifier.object
+    if source is None or source.type != "MESH":
+        return False
+    source_signature = _seam_object_signature(context.scene, source)
+    target_signature = _seam_object_signature(context.scene, target)
+    if (
+        source_signature is None
+        or target_signature is None
+        or source_signature[0] is not target_signature[0]
+        or source_signature[1] is not target_signature[1]
+        or source_signature[2] != target_signature[2]
+        or source_signature[3] != target_signature[3]
+    ):
+        return False
+    group = target.vertex_groups.get(modifier.vertex_group)
+    if group is None:
+        return False
+    members = set(_vertex_group_members(target, group))
+    if len(members) < PERFECT_SEAM_MIN_VERTICES:
+        return False
+    source_snapshot = _seam_boundary_snapshot(context, source)
+    target_snapshot = _seam_boundary_snapshot(context, target)
+    if source_snapshot is None or target_snapshot is None:
+        return False
+    matches = _reciprocal_seam_matches(
+        source_snapshot,
+        target_snapshot,
+        tolerance,
+    )
+    matched = {
+        target_index: source_index
+        for source_index, target_index, _distance in matches
+        if target_index in members
+    }
+    if set(matched) != members:
+        return False
+    matched_edges = sum(
+        1
+        for edge in target_snapshot["boundary_edges"]
+        if edge[0] in members and edge[1] in members
+    )
+    if matched_edges < PERFECT_SEAM_MIN_EDGES:
+        return False
+    for target_index, source_index in matched.items():
+        if not _matching_vertex_weights(
+            source,
+            source_index,
+            target,
+            target_index,
+        ):
+            return False
+        if (
+            _angle_between(
+                source_snapshot["rest_normals"][source_index],
+                target_snapshot["rest_normals"][target_index],
+            )
+            > PERFECT_SEAM_REST_MAX_ANGLE
+        ):
+            return False
+    return True
+
+
+def _configure_perfect_seams(context):
+    """Repair only pose-created skin seams while keeping authored normals intact."""
+
+    scene = context.scene
+    owned_before = list(_owned_seam_modifiers(scene))
+    _disable_perfect_seams(scene)
+    context.view_layer.update()
+    depsgraph = context.evaluated_depsgraph_get()
+    depsgraph.update()
+
+    scale = _stored_float(scene, STUDIO_SCALE_PROPERTY, 1.0)
+    if not math.isfinite(scale) or scale <= 1.0e-6:
+        scale = 1.0
+    match_tolerance = min(1.0e-5, max(1.0e-7, scale * 2.0e-6))
+    links = []
+    snapshots = {}
+
+    for collection in _scene_collections(scene):
+        if (
+            str(collection.get(PART_CATEGORY_PROPERTY, "")).casefold()
+            not in PERFECT_SEAM_CATEGORIES
+        ):
+            continue
+        grouped = {}
+        signatures = {}
+        for obj in collection.objects:
+            signature = _seam_object_signature(scene, obj)
+            if signature is None or signature[0] is not collection:
+                continue
+            signatures[obj] = signature
+            grouped.setdefault(
+                _seam_compatibility_key(signature),
+                [],
+            ).append(obj)
+
+        for candidates in grouped.values():
+            if len(candidates) < 2:
+                continue
+            for obj in candidates:
+                snapshots[obj] = _seam_boundary_snapshot(context, obj)
+            viable = [obj for obj in candidates if snapshots.get(obj) is not None]
+            for left, right in _seam_spatial_candidate_pairs(
+                viable,
+                snapshots,
+                match_tolerance,
+            ):
+                left_snapshot = snapshots[left]
+                right_snapshot = snapshots.get(right)
+                left_signature = signatures[left]
+                right_signature = signatures[right]
+                if (
+                    left_signature[1] is not right_signature[1]
+                    or left_signature[2] != right_signature[2]
+                    or left_signature[3] != right_signature[3]
+                ):
+                    continue
+                matches = _seam_interface(
+                    left,
+                    right,
+                    left_snapshot,
+                    right_snapshot,
+                    match_tolerance,
+                )
+                if matches is None:
+                    continue
+                if _seam_object_rank(left) > _seam_object_rank(right):
+                    source, target = left, right
+                    target_indices = {item[1] for item in matches}
+                else:
+                    source, target = right, left
+                    target_indices = {item[0] for item in matches}
+                links.append((source, target, target_indices))
+
+    links.sort(
+        key=lambda item: (
+            _seam_object_rank(item[0]),
+            _seam_object_rank(item[1]),
+        ),
+        reverse=True,
+    )
+    claimed = {}
+    enabled = []
+    for source, target, target_indices in links:
+        claimed_indices = claimed.setdefault(target, set())
+        if claimed_indices.intersection(target_indices):
+            continue
+        claimed_indices.update(target_indices)
+        enabled.append(
+            _ensure_perfect_seam_link(
+                source,
+                target,
+                target_indices,
+                scale,
+            )
+        )
+
+    # Blender can retain the previous evaluated custom normals briefly after a
+    # modifier visibility change. Reuse a stored link only after independently
+    # rechecking its topology, semantic ownership, material, weights, and exact
+    # boundary group; this keeps repeated Perfect clicks idempotent without
+    # trusting a cached "already fixed" posed-normal measurement.
+    enabled_set = set(enabled)
+    for target, modifier in owned_before:
+        if modifier in enabled_set:
+            continue
+        if _stored_seam_link_is_safe(
+            context,
+            target,
+            modifier,
+            match_tolerance,
+        ):
+            modifier.show_viewport = True
+            modifier.show_render = True
+            enabled.append(modifier)
+
+    context.view_layer.update()
+    depsgraph.update()
+    return enabled
+
+
+def _apply_perfect_seams(context, mode):
+    if mode == PERFECT_RENDER_MODE:
+        return _configure_perfect_seams(context)
+    _disable_perfect_seams(context.scene)
+    return []
+
+
 def _studio_backdrops(scene):
     return [
         obj
@@ -3705,6 +4658,14 @@ def _apply_render_quality(context, mode, *, switch_viewport=True):
         message = f"{labels[mode]} • {device}"
     else:
         raise ClipError(f"Unknown render quality preset: {mode}")
+    # Perfect Final gets one face-only photographic softbox. Light Linking
+    # keeps its diffuse lift and eye catchlights away from the shirt, legs,
+    # accessories, and backdrop; every other mode hides the helper again.
+    _apply_face_focus(context, mode)
+    # Perfect Final also repairs only verified pose-created skin boundaries.
+    # The modifiers remain unapplied and disabled in every other mode, so the
+    # authored mesh normals and all established Render Studio looks stay intact.
+    _apply_perfect_seams(context, mode)
     # Keep the legacy face adjustment only for the original modes. V2 restores
     # authored SSS in this scene without disabling a legacy look in another
     # scene; Preview/Animate still perform the historical global cleanup.
@@ -3777,6 +4738,7 @@ def _apply_color_preset(scene, preset):
     scene.view_settings.exposure = _render_exposure(mode)
     scene.view_settings.gamma = 1.0
     _apply_studio_light_colors(scene, mode, preset)
+    _set_face_focus_color(scene, preset)
     scene["xivblend_color_preset"] = preset
 
 
@@ -4548,6 +5510,8 @@ def unregister():
             _apply_face_skin_profile(scene, False)
         for candidate in bpy.data.scenes:
             _restore_perfect_cycles_baseline(candidate)
+            _disable_face_focus(candidate)
+            _disable_perfect_seams(candidate)
     except Exception:
         pass
     for target_name in list(_runtime_sessions):

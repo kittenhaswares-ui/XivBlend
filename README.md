@@ -89,7 +89,7 @@ The normal Timeline also contains an A-pose at frame 0 and the captured game pos
 - **Animation-browser setup is red:** the previous Blender panel is still active because the update did not install. Update XivBlend, run **Set Up / Update Animation Browser** again, and restart Blender before testing emotes. You can reopen the same `.blend`; click the emote again so XivBlend rebuilds any older cached bundle.
 - **An emote does nothing:** keep FFXIV and XivBlend open, refresh the game catalog, and click again after extraction finishes.
 - **Animation playback is slow:** use **Animate**. Eevee and especially Cycles calculate materials, lighting, and shadows and are intended for previews or final stills.
-- **Dense hair or fur has black blocks in Beauty:** update XivBlend, reinstall the Blender panel, and restart Blender. Browser 0.9.0 migrates the saved render preset when the existing `.blend` reopens; no character re-export is needed.
+- **Dense hair or fur has black blocks in Beauty:** update XivBlend, reinstall the Blender panel, and restart Blender. Browser 0.9.1 migrates the saved render preset when the existing `.blend` reopens; no character re-export is needed.
 - **Setup reports modified game files:** restore TexTools index changes. Normal Penumbra mods do not need to be disabled.
 - **Disk use keeps growing:** repeated exports are separate by design; remove old timestamped folders manually.
 
