@@ -7,7 +7,7 @@ namespace Meddle.Plugin.Services;
 internal static class XivBlendCompanionVersions
 {
     public const string Builder = "0.10.2";
-    public const string AnimationBrowser = "0.9.0";
+    public const string AnimationBrowser = "0.9.1";
 }
 
 internal static class BlenderExecutableDiscovery
