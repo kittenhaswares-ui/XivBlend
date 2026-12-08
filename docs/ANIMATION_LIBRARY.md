@@ -1,17 +1,17 @@
 # XivBlend animation browser
 
-XivBlend 0.0.19 provides an on-demand Blender browser for a deliberately narrow set of player emotes. A click builds one synchronized local bundle: the primary skeletal PAP, the facial clips scheduled by its TMB, real spawned prop assets, and native AVFX metadata all use FFXIV's 30 fps timeline. The browser can also add active overrides and standalone player pose/loop PAPs from one explicitly selected Penumbra mod. It is not a bulk game-asset extractor, and generated game/mod data stays in a shared local cache rather than inside character `.blend` files.
+XivBlend prepares all supported vanilla player emotes in a separate local library for the character's race and face skeleton. Each bundle keeps body, face, props and AVFX metadata on the game's 30 fps timeline. Blender imports only the selected bundle. Explicit Penumbra imports remain on demand.
 
 ## Scope
 
-The current validated `Emote` sheet produces 279 primary icon-click entries:
+The 2026.11.25 game build produced 282 primary icon-click entries:
 
 | Category | Entries |
 | --- | ---: |
-| General | 150 |
-| Special | 100 |
+| General | 152 |
+| Special | 101 |
 | Expressions | 29 |
-| **Total** | **279** |
+| **Total** | **282** |
 
 An entry must have a name, icon, text command, player-emote category, and usable slot-zero `ActionTimeline`. Weapon-drawing rows and `/draw` or `/sheathe` are rejected. The accepted timeline must be either a common body animation or a `facial/pose/` expression.
 
@@ -21,7 +21,7 @@ Included:
 - Race-specific body PAPs when present, with the common `c0101` PAP as the normal named-bone fallback.
 - The face skeleton actually captured on the exported character, such as `f0002`.
 - Exact TMB facial timing. `TMPP` identifies the preferred face library; each embedded `C010` selects and schedules its exact `cfxf_*` clip. Clip-derived and resident packs provide bounded fallbacks for vanilla timelines that omit or mix libraries.
-- Exact TMB model events. The referenced local SqPack model, material, textures, colorset, hand flag, attachment transform, scale, and frame lifetime are exported on demand. New character exports also retain the original glTF basis for attachment bones, correcting Blender's bone-axis presentation before the game's ATCH transform is applied to supported item props.
+- Exact TMB model events. The referenced local SqPack model, material, textures, colorset, hand flag, attachment transform, scale, and frame lifetime are exported with the bundle. New character exports also retain the original glTF basis for attachment bones, correcting Blender's bone-axis presentation before the game's ATCH transform is applied to supported item props.
 - Native AVFX event data. Exact `.avfx` sources are hash-verified in the local cache with TMB timing, color, scale, and placement metadata. Embedded static draw geometry can be converted with a neutral unlit, double-sided inspection material, while Apricot-dependent effects are explicitly identified.
 - Explicitly imported Penumbra player-body PAPs winning for the local player's effective collection. Canonical replacements are labeled with the base emote; standalone player pose/loop paths receive their own **Custom** cards.
 - The game's high-resolution emote icons, extracted locally for the Blender browser.
@@ -32,16 +32,16 @@ Excluded:
 - Alternate emote slots such as intro, ground, chair, and upper-body variants.
 - Sound, camera events, separate spawned-object animation/physics, and Apricot AVFX particle simulation. Static embedded AVFX geometry is inspection-only and is not automatically shown as if it were the complete effect.
 - Custom face-PAP replacements and mod-supplied VFX assets. A custom body PAP can schedule ordinary vanilla facial clips, but custom facial libraries are not trusted/imported in this milestone.
-- Automatic extraction or embedding of the entire catalog.
+- Automatic extraction of custom cards or embedding of the library in character files.
 
-The filter is data-driven, so a future game update can change the count without broadening these exclusions.
+Eligibility describes the player command and primary timeline, independent of unlocks on a particular account. The body timeline must be under `emote/` or `emote_sp/`. The 18 mood and activity labels are editorial assignments by stable Emote row ID. Unclassified future rows appear under Other. The filter is data-driven, so a future game update can change the count without broadening these exclusions.
 
 ## How the bridge works
 
 1. XivBlend builds the vanilla catalog from canonical Excel, icon, TMB, PAP, and SKLB paths in the user's live installation. Penumbra redirections are not used for vanilla cards.
-2. **Set Up / Update Animation Browser** writes the asset-free Blender add-on, catalog JSON, and locally converted icon PNGs.
+2. **Build Player Emote Library + Install Browser** writes the asset-free Blender add-on, catalog JSON, and locally converted icon PNGs.
 3. The generated character `.blend` stores only safe lookup metadata: race code, captured face-skeleton token, catalog schema, and the original source basis required by supported attachment sockets.
-4. Clicking an uncached card writes a local queue request. XivBlend selects the exact primary PAP track from the action TMB, samples it through FFXIV's loaded Havok runtime, then parses that selected track's embedded timeline.
+4. Character export and manual library builds process all vanilla defaults. Clicking a missing card sends an individual local request. XivBlend selects the exact primary PAP track from the action TMB, samples it through FFXIV's loaded Havok runtime, then parses that selected track's embedded timeline.
 5. Every distinct scheduled facial clip is sampled once. The bundle manifest places reusable face GLBs as timed Blender NLA strips, including source-frame slices and held one-frame expressions.
 6. Blender applies the body Action, combines the facial strips, imports supported exact prop assets as transient objects, exposes native AVFX status/metadata and available static inspection geometry, and loops the bundle.
 7. Clicking the same card for the same game build, rig, face, converter, and custom-content hash is a cache hit.
@@ -49,12 +49,12 @@ The filter is data-driven, so a future game update can change the count without 
 
 ## Set up and use
 
-1. Install XivBlend 0.0.19 or newer and select Blender 5.x in the **Export** tab if it was not detected automatically.
+1. Install XivBlend 0.0.20 or newer and select Blender 5.x in the **Export** tab if it was not detected automatically.
 2. Open XivBlend's **Animations** tab in FFXIV.
-3. Click **Set Up / Update Animation Browser** and wait for both status messages to finish.
+3. Click **Build Player Emote Library + Install Browser** and wait for both status messages to finish.
 4. Export a character with race and face-skeleton metadata, then restart Blender if it was already open.
 5. In the 3D View press `N`, open **XivBlend**, and expand **Player Emotes**.
-6. Search or filter by category, then click a card. Keep FFXIV and XivBlend running for the first uncached play.
+6. Search or filter by emotion or category, then click a card. Keep FFXIV and XivBlend running for the first uncached play.
 7. Click **Stop / Restore Captured Pose** to remove the runtime bundle and return to the exported pose.
 
 The browser targets the active armature, or the exported primary armature when no suitable rig is selected.
@@ -76,7 +76,7 @@ The importer has conservative PAP size, cumulative-import, animation-count, dura
 
 ## Render Studio controls
 
-Animation-browser 0.9.1 also provides **XivBlend** → **Render Studio**:
+Animation-browser 0.10.0 also provides **XivBlend** → **Render Studio**:
 
 - **Animate** switches the 3D View to Blender's lightweight Solid shading without replacing any character material.
 - **Preview** uses Eevee, the real materials, and the exported studio lights for quick shaded checks.
@@ -91,7 +91,7 @@ Animation-browser 0.9.1 also provides **XivBlend** → **Render Studio**:
 
 The retired clay material override is removed automatically if an older file or session still contains it. Runtime animation, prop, and effect data are still removed before saving and restored afterward, so a preview does not silently bloat the character `.blend`.
 
-When an existing file opens, browser 0.9.1 safely reapplies its saved Render Studio preset without changing the saved viewport shading. This also migrates old Beauty files from the former eight-layer transparent-ray cutoff and reconstructs a saved Mood setup from stored Beauty baselines without cumulative drift.
+When an existing file opens, browser 0.10.0 safely reapplies its saved Render Studio preset without changing the saved viewport shading. This also migrates old Beauty files from the former eight-layer transparent-ray cutoff and reconstructs a saved Mood setup from stored Beauty baselines without cumulative drift.
 
 ## Cache and updates
 
@@ -101,11 +101,11 @@ The shared cache is stored under:
 %LOCALAPPDATA%\XivBlend\AnimationLibrary
 ```
 
-Catalog builds are separated by game version, client language, and converter version. Body cache paths also include the captured face key, and custom cards include a content-derived identity. `current.json` points Blender to the active build. Icons are prepared during setup; bundles and GLBs are generated only when clicked.
+Catalog builds are separated by game version, client language, and converter version. Body cache paths also include the captured face key, and custom cards include a content-derived identity. `current.json` points Blender to the active build. Each run validates existing bundles and their assets, then builds missing or invalid ones. Individual errors are logged and counted. Cancel and restart to resume. After a game update, a stale queue request triggers publication of the current catalog and a single retry by stable entry ID.
 
-The 0.0.19 compatibility line is animation browser 0.9.1, character builder 0.10.2, catalog/request schema 2, and bundle schema 3. Static AVFX inspection meshes use cache format v2; an older v1 preview is not reused and is regenerated when the relevant emote bundle rebuilds.
+The 0.0.20 compatibility line is animation browser 0.10.0, character builder 0.10.2, catalog/request schema 2, and bundle schema 3. Static AVFX inspection meshes use cache format v2; an older v1 preview is not reused and is regenerated when the relevant emote bundle rebuilds.
 
-- Run **Refresh Game Catalog** after a game update, language change, or custom-source import.
+- Run **Update Player Emote Library** after a game update, language change, or custom-source import.
 - Use **Reinstall Blender Panel** when only the add-on needs an update.
 - If browser setup reports an error in red, update XivBlend, rerun setup, and restart Blender. The existing character `.blend` remains usable; clicking the emote again rebuilds an obsolete cached bundle on demand.
 - Use **Open Local Animation Cache** to inspect storage.

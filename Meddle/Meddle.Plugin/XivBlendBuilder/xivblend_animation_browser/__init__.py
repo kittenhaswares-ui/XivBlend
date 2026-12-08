@@ -9,7 +9,7 @@ pose and remove those Actions before Blender writes a .blend file.
 bl_info = {
     "name": "XivBlend Animation Browser",
     "author": "XivBlend contributors",
-    "version": (0, 9, 1),
+    "version": (0, 10, 0),
     "blender": (5, 0, 0),
     "location": "3D View > Sidebar > XivBlend",
     "description": "Browse FFXIV player emotes and frame portrait renders",
@@ -559,7 +559,7 @@ def _load_catalog(force=False):
         usable_entries.append(raw_entry)
 
     usable_entries.sort(key=lambda item: (
-        str(_field(item, "Category", default="Other") or "Other").casefold(),
+        _entry_emotion(item).casefold(),
         str(_field(item, "Name", default="")).casefold(),
         _id_text(_field(item, "EntryId", "EmoteId", "Id")),
     ))
@@ -613,6 +613,11 @@ def _entry_command(entry):
 
 def _entry_category(entry):
     return str(_field(entry, "Category", default="Other") or "Other")
+
+
+def _entry_emotion(entry):
+    # Older catalogs have only a category. Keep those cards grouped as before.
+    return str(_field(entry, "Emotion") or "").strip() or _entry_category(entry)
 
 
 def _entry_source_kind(entry):
@@ -1162,6 +1167,7 @@ def _filtered_entries(context, catalog):
     scene = context.scene
     search = str(getattr(scene, "xivblend_animation_search", "") or "").strip().casefold()
     category = str(getattr(scene, "xivblend_animation_category", "") or "")
+    emotion = getattr(scene, "xivblend_animation_emotion", "")
     race = ""
     target = _target_armature(context)
     if target is not None:
@@ -1175,8 +1181,10 @@ def _filtered_entries(context, catalog):
             continue
         if category and category != "__ALL__" and _entry_category(entry) != category:
             continue
+        if emotion and emotion != "__ALL__" and _entry_emotion(entry) != emotion:
+            continue
         searchable = " ".join((
-            _entry_name(entry), _entry_command(entry), _entry_category(entry),
+            _entry_name(entry), _entry_command(entry), _entry_category(entry), _entry_emotion(entry),
             _entry_source_kind(entry), _entry_source_name(entry),
         )).casefold()
         if search and search not in searchable:
@@ -2435,6 +2443,7 @@ def _atomic_request(catalog, entry, variant, race, face, expected_kind, expected
 
     _pending_requests[request_id] = {
         "created": time.monotonic(),
+        "catalog_identity": (catalog["game_version"], catalog["catalog_path"]),
         "expected_kind": expected_kind,
         "expected_path": str(expected_path),
         "target": target.name,
@@ -2460,6 +2469,8 @@ def _response_state(record):
         except CatalogError:
             continue  # Producer may still be atomically replacing a response.
         status = str(_field(response, "Status", default="") or "").casefold()
+        if status == "catalogchanged":
+            return None, {"kind": "catalog_changed"}
         if status in {"failed", "error", "rejected"}:
             return str(_field(response, "Error", "Message", default="Animation extraction failed")), None
         if status in {"ready", "complete", "completed", "success"}:
@@ -2541,6 +2552,25 @@ def _poll_requests():
             _set_status(error)
             continue
 
+        if response_asset and response_asset["kind"] == "catalog_changed":
+            _pending_requests.pop(request_id, None)
+            _cleanup_response_files(record)
+            try:
+                if record.get("retried"):
+                    raise ClipError("The game catalog changed again. Update the library in XivBlend.")
+                target = bpy.data.objects.get(record["target"])
+                if target is None or target.type != "ARMATURE":
+                    raise ClipError("The original armature is no longer available")
+                # Only the stable entry ID survives a patch. Resolve its current
+                # default variant and cache path, and retain the original rig.
+                catalog = _load_catalog(force=True)
+                if (catalog["game_version"], catalog["catalog_path"]) == record["catalog_identity"]:
+                    raise ClipError("The game catalog is stale. Update the library in XivBlend.")
+                _set_status(_play(bpy.context, record["entry_id"], target=target, retried=True))
+            except Exception as error:
+                _set_status(f"Could not refresh {_entry_name(record['entry'])}: {error}")
+            continue
+
         asset_kind = response_asset["kind"] if response_asset else record.get("expected_kind", "clip")
         asset_path = response_asset["path"] if response_asset else Path(record["expected_path"])
         response_warnings = response_asset.get("warnings", []) if response_asset else []
@@ -2571,6 +2601,14 @@ def _poll_requests():
                 except Exception:
                     pass
         if not asset_path.is_file():
+            continue
+        # A stale manifest can still be present while XivBlend repairs a
+        # missing/corrupt layer. Wait for a complete bundle, not just its JSON.
+        # A ready response can still describe a playable animation with
+        # optional prop/VFX failures. Preserve the normal import warnings.
+        if not response_asset and asset_kind == "bundle" and not _bundle_is_ready(
+            catalog, asset_path, record["entry"], record["variant"]
+        ):
             continue
 
         target = bpy.data.objects.get(record["target"])
@@ -2605,7 +2643,7 @@ def _ensure_poll_timer():
         bpy.app.timers.register(_poll_requests, first_interval=POLL_SECONDS, persistent=True)
 
 
-def _play(context, entry_id, variant_id=""):
+def _play(context, entry_id, variant_id="", *, target=None, retried=False):
     catalog = _load_catalog()
     entry = _find_entry(catalog, entry_id)
     if entry is None:
@@ -2614,7 +2652,8 @@ def _play(context, entry_id, variant_id=""):
     if variant is None:
         raise ClipError(f"'{_entry_name(entry)}' has no playable variant")
     kind = str(_field(variant, "Kind", default="Body") or "Body")
-    target = _target_armature(context, kind)
+    if target is None:
+        target = _target_armature(context, kind)
     if target is None:
         raise ClipError("No armature was found. Open an XivBlend character file first.")
     race, face = _rig_identity(context, target, require_face=kind.casefold() == "face")
@@ -2642,6 +2681,7 @@ def _play(context, entry_id, variant_id=""):
     request_id = _atomic_request(
         catalog, entry, variant, race, face, asset_kind, asset_path, target
     )
+    _pending_requests[request_id]["retried"] = retried
     return f"Preparing {_entry_name(entry)}… request {request_id[:8]}"
 
 
@@ -3017,6 +3057,31 @@ class XIVBLEND_MT_animation_categories(Menu):
         for category in categories:
             operator = layout.operator(XIVBLEND_OT_set_animation_category.bl_idname, text=category)
             operator.category = category
+
+
+class XIVBLEND_OT_set_animation_emotion(Operator):
+    bl_idname = "xivblend.set_animation_emotion"
+    bl_label = "Set Emote Emotion"
+
+    emotion: StringProperty(options={"SKIP_SAVE"})
+
+    def execute(self, context):
+        context.scene.xivblend_animation_emotion = self.emotion
+        return {"FINISHED"}
+
+
+class XIVBLEND_MT_animation_emotions(Menu):
+    bl_idname = "XIVBLEND_MT_animation_emotions"
+    bl_label = "Emotion"
+
+    def draw(self, context):
+        catalog, error = _catalog_or_error()
+        action = XIVBLEND_OT_set_animation_emotion.bl_idname
+        self.layout.operator(action, text="All emotions").emotion = "__ALL__"
+        if not error:
+            emotions = {_entry_emotion(entry) for entry in catalog["entries"]}
+            for emotion in sorted(emotions, key=str.casefold):
+                self.layout.operator(action, text=emotion).emotion = emotion
 
 
 class XIVBLEND_OT_change_animation_page(Operator):
@@ -4904,6 +4969,9 @@ class XIVBLEND_PT_animation_browser(Panel):
         target_row.label(text=f"Rig: {target.name}" if target else "No character rig found", icon="OUTLINER_OB_ARMATURE")
         layout.prop(scene, "xivblend_animation_search", text="", icon="VIEWZOOM")
 
+        emotion = scene.xivblend_animation_emotion
+        emotion_label = "All emotions" if not emotion or emotion == "__ALL__" else emotion
+        layout.menu(XIVBLEND_MT_animation_emotions.bl_idname, text=emotion_label, icon="FILTER")
         category = scene.xivblend_animation_category
         category_label = "All categories" if not category or category == "__ALL__" else category
         layout.menu(XIVBLEND_MT_animation_categories.bl_idname, text=category_label, icon="FILTER")
@@ -4918,8 +4986,12 @@ class XIVBLEND_PT_animation_browser(Panel):
         if not visible:
             layout.label(text="No matching emotes", icon="INFO")
         else:
-            grid = layout.grid_flow(row_major=True, columns=3, even_columns=True, even_rows=True, align=True)
+            group = None
             for entry in visible:
+                if group != _entry_emotion(entry):
+                    group = _entry_emotion(entry)
+                    layout.label(text=group)
+                    grid = layout.grid_flow(row_major=True, columns=3, even_columns=True, even_rows=True, align=True)
                 icon_value = _icon_value(catalog, entry)
                 badge = _entry_source_badge(entry)
                 label = f"[{badge}] {_entry_name(entry)}" if badge else _entry_name(entry)
@@ -5364,6 +5436,8 @@ _CLASSES = (
     XIVBLEND_OT_refresh_animations,
     XIVBLEND_OT_set_animation_category,
     XIVBLEND_MT_animation_categories,
+    XIVBLEND_OT_set_animation_emotion,
+    XIVBLEND_MT_animation_emotions,
     XIVBLEND_OT_change_animation_page,
     XIVBLEND_OT_play_emote,
     XIVBLEND_OT_restore_captured_pose,
@@ -5381,7 +5455,7 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.Scene.xivblend_animation_search = StringProperty(
         name="Search player emotes",
-        description="Filter by emote name, slash command, or category",
+        description="Filter by emote name, slash command, category, or emotion",
         default="",
         update=_reset_page,
         options={"SKIP_SAVE"},
@@ -5389,6 +5463,12 @@ def register():
     bpy.types.Scene.xivblend_animation_category = StringProperty(
         name="Emote category",
         default="__ALL__",
+        options={"SKIP_SAVE"},
+    )
+    bpy.types.Scene.xivblend_animation_emotion = StringProperty(
+        name="Emotion",
+        default="__ALL__",
+        update=_reset_page,
         options={"SKIP_SAVE"},
     )
     bpy.types.Scene.xivblend_animation_page = IntProperty(
@@ -5544,6 +5624,7 @@ def unregister():
     for owner, name in (
         (bpy.types.Scene, "xivblend_animation_search"),
         (bpy.types.Scene, "xivblend_animation_category"),
+        (bpy.types.Scene, "xivblend_animation_emotion"),
         (bpy.types.Scene, "xivblend_animation_page"),
         (bpy.types.Scene, "xivblend_render_quality"),
         (bpy.types.Scene, "xivblend_background_preset"),

@@ -2,9 +2,13 @@ using System.Buffers.Binary;
 using System.Numerics;
 using System.Text;
 using Meddle.Utils.Files;
+using Meddle.Plugin.Models;
+using Meddle.Plugin.Services;
 
 var tests = new (string Name, Action Body)[]
 {
+    ("exports player defaults by emotion and resumes after errors", PlayerBatch),
+    ("limits timelines to executable player emotes", PlayerTimelineScope),
     ("extracts bounded metadata and static mesh", ExtractsBoundedMetadataAndStaticMesh),
     ("classifies the shared sync clip as metadata", ClassifiesSharedSyncClip),
     ("marks dynamic meshless effects as unsupported Apricot", MarksDynamicMeshlessEffectUnsupported),
@@ -35,6 +39,49 @@ foreach (var (name, body) in tests)
 }
 
 return failed == 0 ? 0 : 1;
+
+static void PlayerTimelineScope()
+{
+    if (PlayerEmoteBatch.ResolveKind(2, "emote/wave") != "Body"
+        || PlayerEmoteBatch.ResolveKind(2, "emote_sp/dance") != "Body"
+        || PlayerEmoteBatch.ResolveKind(0, "facial/pose/smile") != "Face"
+        || PlayerEmoteBatch.ResolveKind(2, "battle/action") != null
+        || PlayerEmoteBatch.ResolveKind(0, "emote/wave") != null
+        || EmoteEmotion.Classify(uint.MaxValue) != "Other")
+        throw new Exception("Unexpected emote scope or fallback.");
+}
+
+static void PlayerBatch()
+{
+    var primary = new AnimationCatalogVariant("main", 1, 0, "Default", "Body", "wave",
+        "emote/wave", 2, true, false, "clip", "bundle");
+    AnimationCatalogEntry Card(uint id, string source = "Vanilla") =>
+        new($"entry-{id}", id, $"Card {id}", "/same", 1, 1, "icon", "General", source,
+            source, "main", [primary with { VariantId = "alt", IsDefault = false }, primary],
+            EmoteEmotion.Classify(id));
+    var catalog = new AnimationCatalog(2, 2, "build", "German", DateTimeOffset.UtcNow, "",
+        [Card(18), Card(2), Card(4, "PenumbraMod"), Card(1)]);
+    var seen = new List<string>();
+    var ready = new HashSet<string> { "entry-2" };
+    var errors = 0;
+    (int, int, int) Run(CancellationToken token) => PlayerEmoteBatch.RunAsync(catalog, (entry, variant) =>
+    {
+        seen.Add(entry.EntryId + "/" + variant.VariantId);
+        if (entry.EmoteId == 18 && errors == 0) throw new InvalidDataException("bad clip");
+        return Task.FromResult(!ready.Add(entry.EntryId));
+    }, (_, _, _) => { }, (_, _) => errors++, token).GetAwaiter().GetResult();
+
+    if (Run(default) != (1, 1, 1) || errors != 1
+        || !seen.SequenceEqual(["entry-2/main", "entry-18/main", "entry-1/main"])
+        || Run(default) != (2, 1, 0) || Run(default) != (3, 0, 0))
+        throw new Exception("Incorrect default selection, retry or cache reuse.");
+    try
+    {
+        Run(new CancellationToken(true));
+        throw new Exception("Cancellation was ignored.");
+    }
+    catch (OperationCanceledException) { }
+}
 
 static void ExtractsBoundedMetadataAndStaticMesh()
 {

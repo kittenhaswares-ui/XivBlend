@@ -30,7 +30,7 @@ The following areas are XivBlend-specific orchestration or substantial product w
 
 - `QuickBlendExportService` reserves a unique timestamped output directory, captures the self-only snapshot, runs extraction, invokes Blender, and reports the result.
 - `CharacterPartProvenanceService` converts Penumbra resource information into readable collection labels such as `Hair - <Mod Name>` without renaming imported mesh datablocks.
-- `AnimationLibraryService`, `VanillaPapAnimationExporter`, `AnimationPropAssetExporter`, `AnimationVfxAssetExporter`, and `AvfxStaticMeshPreviewExporter` build bounded, on-demand player-emote bundles.
+- `AnimationLibraryService`, `VanillaPapAnimationExporter`, `AnimationPropAssetExporter`, `AnimationVfxAssetExporter`, and `AvfxStaticMeshPreviewExporter` build bounded player-emote bundles.
 - `PenumbraAnimationModService` imports explicitly selected active PAP overrides from one installed Penumbra mod.
 - `BlenderAnimationBrowserInstaller` installs the reviewed Blender panel and its pinned material runtime.
 - `XivBlendBuilder/build_character.py` imports the glTF, maps FFXIV materials, organizes collections, builds the portrait studio, stores provenance, packs resources, and refuses incomplete scenes.
@@ -61,7 +61,7 @@ The current render rig therefore remains glTF-native. A future optional **NFLB/M
 
 ## Blender scene and render presets
 
-Builder **0.10.2** creates a 1440 x 1800 portrait scene, fitted camera, grounded sweep, and studio lights. Browser **0.9.1** exposes five direct Blender workflows:
+Builder **0.10.2** creates a 1440 x 1800 portrait scene, fitted camera, grounded sweep, and studio lights. Browser **0.10.0** exposes five direct Blender workflows:
 
 - **Animate:** Solid viewport for responsive posing. It does not replace or edit character materials.
 - **Preview:** Eevee with real materials for fast shaded checks.
@@ -77,7 +77,7 @@ Final Cycles modes temporarily lower only an unlinked Principled subsurface-weig
 
 ## Animation storage and schemas
 
-Game assets are not bundled in the plugin or Blender add-on. The plugin builds a versioned local catalog and serves only the selected request. Runtime Actions, facial NLA layers, props, and effects are removed before save, keeping character files smaller and avoiding accidental asset embedding.
+Game assets are not bundled in the plugin or Blender add-on. The plugin builds a versioned local catalog. PlayerEmoteBatch processes vanilla defaults sequentially for the captured rig and releases the shared gate between entries. Interactive requests use the same validation and publication path. Only the selected bundle is imported into Blender. Runtime Actions, facial NLA layers, props, and effects are removed before save, keeping character files smaller and avoiding accidental asset embedding.
 
 Current format layers are:
 
@@ -89,7 +89,7 @@ Current format layers are:
 | Animation bundle | Schema 3 |
 | Stored glTF bone-axis correction | Schema 1 |
 | Blender character builder | 0.10.2 |
-| Blender animation browser | 0.9.1 |
+| Blender animation browser | 0.10.0 |
 
 These versions are intentionally independent of the Dalamud plugin release number. A plugin update can change the builder or browser without changing every data schema, and a schema can change when compatibility requires it. Code should validate the layer it consumes instead of treating the plugin version as a universal format version.
 
@@ -104,7 +104,7 @@ XivBlend must not be used as an asset redistribution tool. Extracted FFXIV data,
 ## Current limitations
 
 - Only the logged-in character is exported; mounts, ornaments, companions, hidden weapons, NPCs, and targets are outside scope.
-- Player emotes and expressions are on demand. Combat and weapon actions, sound, camera events, mounts, and alternate timeline slots are excluded.
+- Player emotes and expressions are prepared by default. Combat and weapon actions, sound, camera events, mounts, and alternate timeline slots are excluded.
 - Timed body and face layers, real model props, and AVFX metadata are supported, but some auxiliary ear/tail/part tracks are not yet merged.
 - Blender does not reproduce the Apricot particle runtime, trails, distortion, collision, or FFXIV's exact game shaders. Static embedded AVFX geometry is inspection data, not equivalent playback.
 - Separate prop animation, physics, unusual attachment classes, cloth/hair simulation, and material animation may require event-specific work.

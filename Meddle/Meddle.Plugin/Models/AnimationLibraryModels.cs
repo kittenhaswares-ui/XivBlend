@@ -27,7 +27,8 @@ public sealed record AnimationCatalogEntry(
     string SourceKind,
     string SourceDisplayName,
     string DefaultVariantId,
-    IReadOnlyList<AnimationCatalogVariant> Variants);
+    IReadOnlyList<AnimationCatalogVariant> Variants,
+    string Emotion = "Custom");
 
 public sealed record AnimationCatalogVariant(
     string VariantId,
@@ -79,7 +80,7 @@ public sealed record AnimationLibraryResponse(
     IReadOnlyList<string>? Warnings = null);
 
 /// <summary>
-/// Persistent, on-demand description of one synchronized emote. The GLBs and
+/// Persistent, rig-specific description of one synchronized emote. The GLBs and
 /// visible effects remain external to the .blend and are loaded only when the
 /// user clicks the corresponding card.
 /// </summary>

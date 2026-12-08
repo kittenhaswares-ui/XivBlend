@@ -33,7 +33,7 @@ public sealed class AnimationLibraryTab : ITab
     public void Draw()
     {
         ImGui.TextWrapped(
-            "Adds a simple XivBlend sidebar to Blender with the game's own emote icons. " +
+            "Builds all vanilla player emotes for your current rig, grouped by emotion in Blender. " +
             "Clicking an icon loads one synchronized body/face bundle and plays it on a loop.");
         ImGui.Spacing();
 
@@ -48,14 +48,22 @@ public sealed class AnimationLibraryTab : ITab
 
         var busy = library.IsPreparing || library.IsServingRequest || installer.IsRunning;
         ImGui.BeginDisabled(busy || library.HasModifiedGameData);
-        if (ImGui.Button("Set Up / Update Animation Browser", new Vector2(-1, 46)))
+        if (ImGui.Button("Build Player Emote Library + Install Browser", new Vector2(-1, 46)))
         {
-            library.StartPrepareLibrary();
-            installer.StartInstall();
+            if (library.StartPlayerLibrary())
+                installer.StartInstall();
         }
         ImGui.EndDisabled();
 
-        if (library.IsPreparing && library.IconTotal > 0)
+        if (library.IsPreparing && ImGui.Button("Cancel library build"))
+            library.CancelPreparation();
+
+        if (library.IsPreparing && library.EmoteTotal > 0)
+        {
+            ImGui.ProgressBar(library.EmoteProgress / (float)library.EmoteTotal, new Vector2(-1, 0),
+                $"Player emotes {library.EmoteProgress}/{library.EmoteTotal}");
+        }
+        else if (library.IsPreparing && library.IconTotal > 0)
         {
             var fraction = Math.Clamp(library.IconProgress / (float)library.IconTotal, 0.0f, 1.0f);
             ImGui.ProgressBar(
@@ -80,9 +88,9 @@ public sealed class AnimationLibraryTab : ITab
 
         ImGui.Spacing();
         ImGui.BeginDisabled(library.IsPreparing || library.IsServingRequest || library.HasModifiedGameData);
-        if (ImGui.Button("Refresh Game Catalog"))
+        if (ImGui.Button("Update Player Emote Library"))
         {
-            library.StartPrepareLibrary();
+            library.StartPlayerLibrary();
         }
         ImGui.EndDisabled();
         ImGui.SameLine();
@@ -108,7 +116,7 @@ public sealed class AnimationLibraryTab : ITab
 
         ImGui.Separator();
         ImGui.TextDisabled("In Blender: press N in the 3D View, open XivBlend, then click Player Emotes.");
-        ImGui.TextDisabled("Keep XivBlend open in FFXIV the first time a clip is clicked; later plays use the local cache.");
+        ImGui.TextDisabled("Character exports also prepare all vanilla player emotes. Cached bundles play offline.");
         ImGui.TextDisabled("Included: player emote body/face timing, exact local props, and indexed native AVFX metadata.");
         ImGui.TextDisabled("Combat and weapon actions stay excluded; Blender does not yet simulate Apricot particle playback.");
         ImGui.TextDisabled("Vanilla extraction bypasses Penumbra. Custom imports ask Penumbra only for your active winning PAP paths.");

@@ -32,6 +32,7 @@ public sealed class QuickBlendExportService : IService, IDisposable
     private readonly IObjectTable objectTable;
     private readonly IClientState clientState;
     private readonly IDalamudPluginInterface pluginInterface;
+    private readonly AnimationLibraryService animations;
     private readonly ResolverService resolverService;
     private readonly ComposerFactory composerFactory;
     private readonly CharacterPartProvenanceService characterPartProvenanceService;
@@ -49,6 +50,7 @@ public sealed class QuickBlendExportService : IService, IDisposable
         IClientState clientState,
         IDalamudPluginInterface pluginInterface,
         ResolverService resolverService,
+        AnimationLibraryService animations,
         ComposerFactory composerFactory,
         CharacterPartProvenanceService characterPartProvenanceService,
         Configuration configuration)
@@ -58,6 +60,7 @@ public sealed class QuickBlendExportService : IService, IDisposable
         this.clientState = clientState;
         this.pluginInterface = pluginInterface;
         this.resolverService = resolverService;
+        this.animations = animations;
         this.composerFactory = composerFactory;
         this.characterPartProvenanceService = characterPartProvenanceService;
         this.configuration = configuration;
@@ -122,7 +125,7 @@ public sealed class QuickBlendExportService : IService, IDisposable
                 ?? throw new InvalidOperationException("The live character could not be resolved.");
 
             var raceCode = checked((ushort)characterInfo.GenderRace);
-            var faceSkeleton = FindFaceSkeletonToken(characterInfo, raceCode);
+            var faceSkeleton = FindFaceSkeletonToken(characterInfo.Skeleton, raceCode);
             var partProvenance = characterPartProvenanceService.Capture(characterInfo);
             snapshot = snapshot with
             {
@@ -167,6 +170,10 @@ public sealed class QuickBlendExportService : IService, IDisposable
             var timestamp = DateTime.Now.ToString("yyyy-MM-dd-HH-mm-ss-fff");
             var outputBaseName = $"XivBlend-{safeName}-{timestamp}";
             var outputDirectory = ReserveUniqueOutputDirectory(configuration.ExportDirectory, outputBaseName);
+
+            // The shared library is independent of the character file and may finish later.
+            if (!animations.IsPreparing)
+                animations.StartPrepareLibrary(raceCode, faceSkeleton);
 
             exportTask = Task.Run(
                 () => ExportCapturedCharacter(characterInfo, snapshot, exportConfig, outputDirectory, safeName),
@@ -324,12 +331,12 @@ public sealed class QuickBlendExportService : IService, IDisposable
             Warnings: warnings);
     }
 
-    private static string? FindFaceSkeletonToken(
-        Models.Layout.ParsedCharacterInfo characterInfo,
+    internal static string? FindFaceSkeletonToken(
+        Models.Skeletons.ParsedSkeleton skeleton,
         ushort raceCode)
     {
         var expectedRace = $"c{raceCode:D4}";
-        foreach (var partialSkeleton in characterInfo.Skeleton.PartialSkeletons)
+        foreach (var partialSkeleton in skeleton.PartialSkeletons)
         {
             if (string.IsNullOrWhiteSpace(partialSkeleton.HandlePath))
             {

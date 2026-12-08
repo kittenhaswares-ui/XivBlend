@@ -62,6 +62,7 @@ public sealed partial class AnimationLibraryService : IService, IDisposable
     ];
 
     private readonly ILogger<AnimationLibraryService> logger;
+    private readonly IObjectTable objectTable;
     private readonly IDataManager dataManager;
     private readonly IClientState clientState;
     private readonly IFramework framework;
@@ -84,6 +85,7 @@ public sealed partial class AnimationLibraryService : IService, IDisposable
 
     public AnimationLibraryService(
         ILogger<AnimationLibraryService> logger,
+        IObjectTable objectTable,
         IDataManager dataManager,
         IClientState clientState,
         IFramework framework,
@@ -94,6 +96,7 @@ public sealed partial class AnimationLibraryService : IService, IDisposable
         PenumbraAnimationModService customMods)
     {
         this.logger = logger;
+        this.objectTable = objectTable;
         this.dataManager = dataManager;
         this.clientState = clientState;
         this.framework = framework;
@@ -145,7 +148,7 @@ public sealed partial class AnimationLibraryService : IService, IDisposable
             .ToArray();
     }
 
-    public bool StartPrepareLibrary()
+    public bool StartPrepareLibrary(ushort? race = null, string? face = null)
     {
         if (IsPreparing)
         {
@@ -167,6 +170,8 @@ public sealed partial class AnimationLibraryService : IService, IDisposable
         try
         {
             Status = "Reading the vanilla player emote catalog...";
+            if (race.HasValue && !PlayerRaceCodes.Contains(race.Value))
+                throw new InvalidOperationException("The selected rig is not a player race.");
             nextCatalog = BuildCatalog();
             lock (stateLock)
             {
@@ -181,9 +186,12 @@ public sealed partial class AnimationLibraryService : IService, IDisposable
             return false;
         }
 
-        prepareTask = Task.Run(
-            () => PrepareLibraryFilesAsync(nextCatalog, disposeToken.Token),
-            disposeToken.Token);
+        preparation?.Dispose();
+        preparation = CancellationTokenSource.CreateLinkedTokenSource(disposeToken.Token);
+        var token = preparation.Token;
+        Volatile.Write(ref emoteTotal, 0);
+        Volatile.Write(ref iconTotal, 0);
+        prepareTask = Task.Run(() => PrepareLibraryFilesAsync(nextCatalog, race, face, token));
         return true;
     }
 
@@ -234,7 +242,7 @@ public sealed partial class AnimationLibraryService : IService, IDisposable
 
             var timelineKey = timeline.Value.Key.ToString().Trim().Replace('\\', '/');
             var key = timelineKey;
-            var kind = ResolveKind(timeline.Value.LoadType, key);
+            var kind = PlayerEmoteBatch.ResolveKind(timeline.Value.LoadType, key);
             if (kind is null)
             {
                 continue;
@@ -300,7 +308,8 @@ public sealed partial class AnimationLibraryService : IService, IDisposable
                 SourceKind: "Vanilla",
                 SourceDisplayName: "FINAL FANTASY XIV",
                 DefaultVariantId: variantId,
-                Variants: [variant]));
+                Variants: [variant],
+                Emotion: EmoteEmotion.Classify(emote.RowId)));
         }
 
         if (entries.Count == 0)
@@ -321,7 +330,7 @@ public sealed partial class AnimationLibraryService : IService, IDisposable
             Entries: entries.OrderBy(entry => entry.EmoteId ?? uint.MaxValue).ToArray());
     }
 
-    private async Task PrepareLibraryFilesAsync(AnimationCatalog preparedCatalog, CancellationToken cancellationToken)
+    private async Task PrepareLibraryFilesAsync(AnimationCatalog preparedCatalog, ushort? race, string? face, CancellationToken cancellationToken)
     {
         try
         {
@@ -332,9 +341,6 @@ public sealed partial class AnimationLibraryService : IService, IDisposable
                 var iconDirectory = Path.Combine(buildRoot, "icons");
                 Directory.CreateDirectory(buildRoot);
                 Directory.CreateDirectory(iconDirectory);
-
-                var catalogPath = Path.Combine(buildRoot, "catalog.json");
-                AtomicWriteJson(catalogPath, preparedCatalog);
 
                 var uniqueIcons = preparedCatalog.Entries
                     .Select(entry => entry.ResolvedIconId)
@@ -351,20 +357,20 @@ public sealed partial class AnimationLibraryService : IService, IDisposable
                     var outputPath = Path.Combine(iconDirectory, $"{iconId:D6}.png");
                     if (!File.Exists(outputPath))
                     {
-                        ExportVanillaIcon(iconId, outputPath);
+                        try
+                        {
+                            ExportVanillaIcon(iconId, outputPath);
+                        }
+                        catch (Exception exception) when (exception is not OperationCanceledException)
+                        {
+                            logger.LogWarning(exception, "Could not extract emote icon {IconId}", iconId);
+                        }
                     }
 
                     Interlocked.Increment(ref iconProgress);
                 }
 
-                var relativeCatalogPath = Path.GetRelativePath(LibraryRoot, catalogPath)
-                    .Replace(Path.DirectorySeparatorChar, '/');
-                var pointer = new AnimationLibraryPointer(
-                    SchemaVersion: CatalogSchemaVersion,
-                    GameVersion: preparedCatalog.GameVersion,
-                    Language: preparedCatalog.Language,
-                    CatalogRelativePath: relativeCatalogPath);
-                AtomicWriteJson(Path.Combine(LibraryRoot, "current.json"), pointer);
+                PublishCatalog(preparedCatalog);
 
                 var customCount = preparedCatalog.Entries.Count(item =>
                     !string.Equals(item.SourceKind, "Vanilla", StringComparison.OrdinalIgnoreCase));
@@ -381,6 +387,9 @@ public sealed partial class AnimationLibraryService : IService, IDisposable
             {
                 operationGate.Release();
             }
+
+            if (race.HasValue)
+                await ExportEmotesAsync(preparedCatalog, race.Value, face, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -392,6 +401,16 @@ public sealed partial class AnimationLibraryService : IService, IDisposable
             Status = "Animation library preparation failed.";
             logger.LogError(exception, "Could not prepare XivBlend animation library files");
         }
+    }
+
+    private static void PublishCatalog(AnimationCatalog active)
+    {
+        var path = Path.Combine(GetBuildRoot(active), "catalog.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        AtomicWriteJson(path, active);
+        var pointer = new AnimationLibraryPointer(CatalogSchemaVersion, active.GameVersion, active.Language,
+            ToLibraryRelative(path));
+        AtomicWriteJson(Path.Combine(LibraryRoot, "current.json"), pointer);
     }
 
     private void ExportVanillaIcon(uint iconId, string outputPath)
@@ -494,9 +513,11 @@ public sealed partial class AnimationLibraryService : IService, IDisposable
                     .ConfigureAwait(false);
                 if (!string.Equals(request.GameVersion, activeCatalog.GameVersion, StringComparison.Ordinal))
                 {
-                    throw new InvalidOperationException(
-                        $"The Blender file requested game build {request.GameVersion}, but XivBlend is on " +
-                        $"{activeCatalog.GameVersion}. Refresh the animation browser catalog.");
+                    PublishCatalog(activeCatalog);
+                    WriteResponse(new AnimationLibraryResponse(QueueSchemaVersion, request.RequestId,
+                        "CatalogChanged", null, null, "Game build changed. Reload the player emote catalog.",
+                        null, null, null, null));
+                    return;
                 }
 
                 var entry = FindRequestedEntry(activeCatalog, request)
@@ -505,63 +526,15 @@ public sealed partial class AnimationLibraryService : IService, IDisposable
                     ?? throw new KeyNotFoundException($"Animation variant '{request.VariantId}' was not found.");
                 ValidateVariantRequest(request, variant);
 
-                if (entry.SourceKind == "Vanilla" && HasModifiedGameData)
-                {
-                    throw new InvalidOperationException(
-                        "Dalamud reports modified live SqPack files. XivBlend refused this vanilla request; " +
-                        "disable or restore TexTools index modifications first.");
-                }
-
-                var buildRoot = GetBuildRoot(activeCatalog);
-                var relativeClipPath = ResolveClipRelativePath(variant, request);
-                var outputPath = ResolveInside(buildRoot, relativeClipPath);
-                var relativeBundlePath = ResolveBundleRelativePath(variant, request);
-                var bundlePath = ResolveInside(buildRoot, relativeBundlePath);
-                var cachedBundle = ReadValidBundle(bundlePath, entry, variant, request);
-                if (cachedBundle is not null)
-                {
-                    WriteResponse(new AnimationLibraryResponse(
-                        SchemaVersion: QueueSchemaVersion,
-                        RequestId: request.RequestId,
-                        Status: "ready",
-                        ClipRelativePath: ToLibraryRelative(outputPath),
-                        BundleRelativePath: ToLibraryRelative(bundlePath),
-                        Error: null,
-                        FrameCount: cachedBundle.FrameEnd - cachedBundle.FrameStart + 1,
-                        DurationSeconds: (cachedBundle.FrameEnd - cachedBundle.FrameStart)
-                            / (float)cachedBundle.FramesPerSecond,
-                        AnimatedBoneCount: null,
-                        SourcePap: cachedBundle.Layers.FirstOrDefault()?.SourcePap,
-                        Warnings: cachedBundle.Warnings));
-                    Status = $"Animation cache hit: {entry.Name}.";
-                    return;
-                }
-
-                Status = $"Decoding synchronized animation bundle: {entry.Name}...";
-                var built = await BuildAnimationBundleAsync(
-                        activeCatalog,
-                        entry,
-                        variant,
-                        request,
-                        outputPath,
-                        cancellationToken)
+                var result = await EnsureBundleAsync(activeCatalog, entry, variant, request, cancellationToken)
                     .ConfigureAwait(false);
-                Directory.CreateDirectory(Path.GetDirectoryName(bundlePath)!);
-                AtomicWriteJson(bundlePath, built.Manifest, MaximumBundleJsonBytes);
-
+                var manifest = result.Manifest;
                 WriteResponse(new AnimationLibraryResponse(
-                    SchemaVersion: QueueSchemaVersion,
-                    RequestId: request.RequestId,
-                    Status: "ready",
-                    ClipRelativePath: ToLibraryRelative(outputPath),
-                    BundleRelativePath: ToLibraryRelative(bundlePath),
-                    Error: null,
-                    FrameCount: built.Manifest.FrameEnd - built.Manifest.FrameStart + 1,
-                    DurationSeconds: (built.Manifest.FrameEnd - built.Manifest.FrameStart)
-                        / (float)built.Manifest.FramesPerSecond,
-                    AnimatedBoneCount: null,
-                    SourcePap: built.Manifest.Layers.FirstOrDefault()?.SourcePap,
-                    Warnings: built.Manifest.Warnings));
+                    QueueSchemaVersion, request.RequestId, "ready",
+                    ToLibraryRelative(result.Clip), ToLibraryRelative(result.Bundle), null,
+                    manifest.FrameEnd - manifest.FrameStart + 1,
+                    (manifest.FrameEnd - manifest.FrameStart) / (float)manifest.FramesPerSecond,
+                    null, manifest.Layers.FirstOrDefault()?.SourcePap, manifest.Warnings));
                 Status = $"Animation ready in Blender: {entry.Name}.";
             }
             finally
@@ -1315,6 +1288,7 @@ public sealed partial class AnimationLibraryService : IService, IDisposable
         AnimationLibraryRequest request)
     {
         return manifest is not null
+               && manifest.GameVersion == request.GameVersion
                && manifest.SchemaVersion == BundleSchemaVersion
                && manifest.ConverterVersion == VanillaPapAnimationExporter.ConverterVersion
                && string.Equals(manifest.EntryId, entry.EntryId, StringComparison.Ordinal)
@@ -2043,16 +2017,6 @@ public sealed partial class AnimationLibraryService : IService, IDisposable
         }
     }
 
-    private static string? ResolveKind(byte loadType, string key)
-    {
-        return loadType switch
-        {
-            2 => "Body",
-            0 when key.StartsWith("facial/pose/", StringComparison.Ordinal) => "Face",
-            _ => null,
-        };
-    }
-
     private static string GetBuildRoot(AnimationCatalog value)
     {
         var safeVersion = SafeDirectorySegment().Replace(value.GameVersion, "_");
@@ -2149,6 +2113,7 @@ public sealed partial class AnimationLibraryService : IService, IDisposable
         _ = Task.WhenAll(prepareTask, requestTask).ContinueWith(
             _ =>
             {
+                preparation?.Dispose();
                 operationGate.Dispose();
                 disposeToken.Dispose();
             },

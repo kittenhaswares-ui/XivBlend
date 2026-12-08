@@ -51,16 +51,16 @@ Nothing is overwritten. This is safer, but old exports can use a lot of space. O
 
 ## Use animations
 
-Open XivBlend's **Animations** tab in FFXIV and press **Set Up / Update Animation Browser**. This creates the local emote catalog and installs the XivBlend panel in Blender. Restart Blender if it was already open.
+Open XivBlend's **Animations** tab in FFXIV and press **Build Player Emote Library + Install Browser**. This installs the Blender panel and builds a shared local library for the current player rig. Character exports also start the library build automatically. Use **Update Player Emote Library** to check or resume it without reinstalling the panel. Restart Blender if it was already open.
 
 In Blender:
 
 1. Put the mouse over the 3D View and press `N`.
 2. Open the **XivBlend** tab.
-3. Open **Player Emotes** and click an emote icon.
+3. Open **Player Emotes**, filter by emotion or game category, and click an emote icon.
 4. Use **Stop / Restore Captured Pose** when you want the original exported pose back.
 
-Keep FFXIV running with XivBlend enabled the first time you click an uncached emote. XivBlend extracts only that selected animation bundle. Later plays use the local cache. Supported emotes can include their body animation, timed facial animation, real game prop, and AVFX information on the same 30 fps timeline.
+Keep FFXIV and XivBlend running until the **Animations** tab finishes. The first run prepares every supported vanilla player emote for the current rig. It can take time and disk space. Cancel at any point and run again to reuse completed bundles. Prepared emotes play offline. Missing bundles and custom cards can still be requested individually while the plugin is running. Supported emotes can include their body animation, timed facial animation, real game prop, and AVFX information on the same 30 fps timeline.
 
 To add a Penumbra animation mod, use **Refresh Penumbra Mods**, choose the mod, and press **Add Active Animation Overrides**. XivBlend reads only the active winning player-animation files for your own character. It does not change the mod or its options.
 
@@ -85,11 +85,11 @@ The normal Timeline also contains an A-pose at frame 0 and the captured game pos
 ## Common problems
 
 - **Export does not start:** confirm Blender 5.x is selected and the original Meddle plugin is disabled.
-- **The Blender panel is missing:** run **Set Up / Update Animation Browser** again, then restart Blender and press `N` in the 3D View.
-- **Animation-browser setup is red:** the previous Blender panel is still active because the update did not install. Update XivBlend, run **Set Up / Update Animation Browser** again, and restart Blender before testing emotes. You can reopen the same `.blend`; click the emote again so XivBlend rebuilds any older cached bundle.
+- **The Blender panel is missing:** run **Build Player Emote Library + Install Browser** again, then restart Blender and press `N` in the 3D View.
+- **Animation-browser setup is red:** the previous Blender panel is still active because the update did not install. Update XivBlend, run **Build Player Emote Library + Install Browser** again, and restart Blender before testing emotes. You can reopen the same `.blend`; click the emote again so XivBlend rebuilds any older cached bundle.
 - **An emote does nothing:** keep FFXIV and XivBlend open, refresh the game catalog, and click again after extraction finishes.
 - **Animation playback is slow:** use **Animate**. Eevee and especially Cycles calculate materials, lighting, and shadows and are intended for previews or final stills.
-- **Dense hair or fur has black blocks in Beauty:** update XivBlend, reinstall the Blender panel, and restart Blender. Browser 0.9.1 migrates the saved render preset when the existing `.blend` reopens; no character re-export is needed.
+- **Dense hair or fur has black blocks in Beauty:** update XivBlend, reinstall the Blender panel, and restart Blender. Browser 0.10.0 migrates the saved render preset when the existing `.blend` reopens; no character re-export is needed.
 - **Setup reports modified game files:** restore TexTools index changes. Normal Penumbra mods do not need to be disabled.
 - **Disk use keeps growing:** repeated exports are separate by design; remove old timestamped folders manually.
 
