@@ -376,7 +376,9 @@ public class ComposerCache
         
         var texture = tex.ToResource().ToTexture();
         using var memoryStream = new MemoryStream();
-        texture.Bitmap.Encode(memoryStream, SKEncodedImageFormat.Png, 100);
+        using var bitmap = texture.Bitmap;
+        if (!bitmap.Encode(memoryStream, SKEncodedImageFormat.Png, 100))
+            throw new InvalidDataException($"Could not encode texture {fullPath}.");
         var textureBytes = memoryStream.ToArray();
         WriteAllBytesAtomic(pngCachePath, textureBytes);
         return TrackCacheFile(pngCachePath);

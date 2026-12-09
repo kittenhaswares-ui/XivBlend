@@ -51,7 +51,7 @@ Nothing is overwritten. This is safer, but old exports can use a lot of space. O
 
 ## Use animations
 
-Open XivBlend's **Animations** tab in FFXIV and press **Build Player Emote Library + Install Browser**. This installs the Blender panel and builds a shared local library for the current player rig. Character exports also start the library build automatically. Use **Update Player Emote Library** to check or resume it without reinstalling the panel. Restart Blender if it was already open.
+Open XivBlend's **Animations** tab in FFXIV and press **Build Player Emote Library + Install Browser**. This installs the Blender panel and builds a shared local library for the current player rig. Character exports start the library build automatically after Blender has saved the character successfully. Use **Update Player Emote Library** to check or resume it without reinstalling the panel. Restart Blender if it was already open.
 
 In Blender:
 

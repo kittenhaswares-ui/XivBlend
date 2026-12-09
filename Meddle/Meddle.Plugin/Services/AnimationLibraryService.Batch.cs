@@ -75,7 +75,8 @@ public sealed partial class AnimationLibraryService
         }, (entry, exception) =>
         {
             LastError = $"{entry.Name}: {exception.Message}";
-            logger.LogWarning(exception, "Could not prepare player emote {EntryId}", entry.EntryId);
+            logger.LogWarning(exception, "Could not prepare player emote {EntryId} ({Name}): {Reason}",
+                entry.EntryId, entry.Name, exception.Message);
         }, token).ConfigureAwait(false);
 
         Volatile.Write(ref emoteProgress, EmoteTotal);

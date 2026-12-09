@@ -30,7 +30,7 @@ public sealed class SkTexture
         
         public SkTexture(int width, int height)
         {
-            Data = new byte[width * height * 4];
+            Data = new byte[checked(width * height * 4)];
             Width = width;
             Height = height;
         }
@@ -47,7 +47,9 @@ public sealed class SkTexture
             }
             else
             {
+                // The span points into native pixels and does not root their owner.
                 bitmap.GetPixelSpan().CopyTo(Data);
+                GC.KeepAlive(bitmap);
             }
         }
 

@@ -188,7 +188,9 @@ public static class ArrayTextureUtil
         // Save the combined image as a PNG
         var combinedImagePath = Path.Combine(outDir, $"{fileName}.{width}x{height}.vertical.png");
         using var memoryStream = new MemoryStream();
-        combinedImage.Bitmap.Encode(memoryStream, SKEncodedImageFormat.Png, 100);
+        using var bitmap = combinedImage.Bitmap;
+        if (!bitmap.Encode(memoryStream, SKEncodedImageFormat.Png, 100))
+            throw new InvalidDataException($"Could not encode texture array {fileName}.");
         var textureData = memoryStream.ToArray();
         WriteAllBytesAtomic(combinedImagePath, textureData);
         Plugin.Logger.LogInformation("Saved vertical array texture to {Path}", combinedImagePath);

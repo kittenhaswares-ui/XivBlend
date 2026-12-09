@@ -41,7 +41,7 @@ Eligibility describes the player command and primary timeline, independent of un
 1. XivBlend builds the vanilla catalog from canonical Excel, icon, TMB, PAP, and SKLB paths in the user's live installation. Penumbra redirections are not used for vanilla cards.
 2. **Build Player Emote Library + Install Browser** writes the asset-free Blender add-on, catalog JSON, and locally converted icon PNGs.
 3. The generated character `.blend` stores only safe lookup metadata: race code, captured face-skeleton token, catalog schema, and the original source basis required by supported attachment sockets.
-4. Character export and manual library builds process all vanilla defaults. Clicking a missing card sends an individual local request. XivBlend selects the exact primary PAP track from the action TMB, samples it through FFXIV's loaded Havok runtime, then parses that selected track's embedded timeline.
+4. After the character file is saved, XivBlend prepares all vanilla defaults for the captured rig. Character conversion shares a lock with emote extraction, so a manual batch can pause between emotes. Clicking a missing card sends an individual local request. XivBlend selects the exact primary PAP track from the action TMB, samples it through FFXIV's loaded Havok runtime, then parses that selected track's embedded timeline.
 5. Every distinct scheduled facial clip is sampled once. The bundle manifest places reusable face GLBs as timed Blender NLA strips, including source-frame slices and held one-frame expressions.
 6. Blender applies the body Action, combines the facial strips, imports supported exact prop assets as transient objects, exposes native AVFX status/metadata and available static inspection geometry, and loops the bundle.
 7. Clicking the same card for the same game build, rig, face, converter, and custom-content hash is a cache hit.
@@ -103,7 +103,7 @@ The shared cache is stored under:
 
 Catalog builds are separated by game version, client language, and converter version. Body cache paths also include the captured face key, and custom cards include a content-derived identity. `current.json` points Blender to the active build. Each run validates existing bundles and their assets, then builds missing or invalid ones. Individual errors are logged and counted. Cancel and restart to resume. After a game update, a stale queue request triggers publication of the current catalog and a single retry by stable entry ID.
 
-The 0.0.20 compatibility line is animation browser 0.10.0, character builder 0.10.2, catalog/request schema 2, and bundle schema 3. Static AVFX inspection meshes use cache format v2; an older v1 preview is not reused and is regenerated when the relevant emote bundle rebuilds.
+Versions 0.0.20 and 0.0.21 use animation browser 0.10.0, character builder 0.10.2, catalog/request schema 2, and bundle schema 3. Static AVFX inspection meshes use cache format v2. An older v1 preview is regenerated when the relevant emote bundle rebuilds.
 
 - Run **Update Player Emote Library** after a game update, language change, or custom-source import.
 - Use **Reinstall Blender Panel** when only the add-on needs an update.

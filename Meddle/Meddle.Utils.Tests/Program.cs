@@ -7,6 +7,8 @@ using Meddle.Plugin.Services;
 
 var tests = new (string Name, Action Body)[]
 {
+    ("keeps decoded texture pixels and PNG bytes alive across collections", TextureLifetimeTests.Run),
+    ("serializes character and animation exports and queues only successful rigs", CharacterSequence),
     ("exports player defaults by emotion and resumes after errors", PlayerBatch),
     ("limits timelines to executable player emotes", PlayerTimelineScope),
     ("extracts bounded metadata and static mesh", ExtractsBoundedMetadataAndStaticMesh),
@@ -39,6 +41,44 @@ foreach (var (name, body) in tests)
 }
 
 return failed == 0 ? 0 : 1;
+
+static void CharacterSequence()
+{
+    using var gate = new SemaphoreSlim(1, 1);
+    var sequence = new CharacterExportSequence(gate);
+    using var started = new ManualResetEventSlim();
+    using var finish = new ManualResetEventSlim();
+    var timeout = TimeSpan.FromSeconds(5);
+
+    // Simulate an already running manual emote. No thread blocks the UI.
+    gate.Wait();
+    var export = sequence.Start(() =>
+    {
+        started.Set();
+        return finish.Wait(timeout);
+    }, 801, "f0002", default);
+    if (started.Wait(50) || sequence.TryTakeCompletedRig(out _))
+        throw new Exception("Character work overlapped an existing emote.");
+    gate.Release();
+    if (!started.Wait(timeout) || gate.Wait(0) || sequence.TryTakeCompletedRig(out _))
+        throw new Exception("Animation work started before the character was saved.");
+    finish.Set();
+    if (!export.Wait(timeout) || gate.CurrentCount != 1
+        || !sequence.TryTakeCompletedRig(out var rig) || rig != (801, "f0002")
+        || sequence.TryTakeCompletedRig(out _))
+        throw new Exception("Expected exactly one completed rig.");
+
+    sequence.Start(() => false, 101, null, default).GetAwaiter().GetResult();
+    using var cancelled = new CancellationTokenSource();
+    gate.Wait();
+    var pending = sequence.Start(() => true, 101, null, cancelled.Token);
+    cancelled.Cancel();
+    try { pending.GetAwaiter().GetResult(); }
+    catch (OperationCanceledException) { }
+    gate.Release();
+    if (!pending.IsCanceled || gate.CurrentCount != 1 || sequence.TryTakeCompletedRig(out _))
+        throw new Exception("A failed or cancelled export scheduled animations or leaked the gate.");
+}
 
 static void PlayerTimelineScope()
 {

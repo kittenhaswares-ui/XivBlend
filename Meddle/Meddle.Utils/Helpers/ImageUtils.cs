@@ -38,24 +38,15 @@ public static class ImageUtils
             file.TextureBuffer);
     }
 
-    public static ReadOnlySpan<byte> ImageAsPng(this Image image)
+    public readonly record struct RgbaImage(int Width, int Height, byte[] Pixels);
+
+    public static byte[] ImageAsPng(this RgbaImage image)
     {
-        unsafe
-        {
-            var bufferCopy = image.Span.ToArray();
-            fixed (byte* data = bufferCopy)
-            {
-                using var bitmap = new SKBitmap();
-                var info = new SKImageInfo(image.Width, image.Height, SKColorType.Rgba8888, SKAlphaType.Unpremul);
-
-                bitmap.InstallPixels(info, (IntPtr)data, image.Width * 4);
-
-                var str = new SKDynamicMemoryWStream();
-                bitmap.Encode(str, SKEncodedImageFormat.Png, 100);
-
-                return str.DetachAsData().AsSpan();
-            }
-        }
+        using var bitmap = new SKBitmap(image.Width, image.Height, SKColorType.Rgba8888, SKAlphaType.Unpremul);
+        image.Pixels.AsSpan().CopyTo(bitmap.GetPixelSpan());
+        using var png = bitmap.Encode(SKEncodedImageFormat.Png, 100)
+            ?? throw new InvalidDataException("Could not encode texture as PNG.");
+        return png.ToArray();
     }
 
     // public static TexMeta GetTexMeta(TextureResource resource)
@@ -100,85 +91,47 @@ public static class ImageUtils
         return meta;
     }
 
-    public static Image GetTexData(TexFile tex, int arrayLevel, int mipLevel, int slice)
+    private static unsafe void CopyPixels(ScratchImage image, ReadOnlySpan<byte> source)
+    {
+        // OtterTex exposes the freshly allocated native buffer as read-only.
+        var pixels = image.Pixels;
+        fixed (byte* data = pixels)
+            source.CopyTo(new Span<byte>(data, pixels.Length));
+        GC.KeepAlive(image);
+    }
+
+    public static RgbaImage GetTexData(TexFile tex, int arrayLevel, int mipLevel, int slice)
     {
         var meta = GetTexMeta(tex);
-        ScratchImage si;
-        Image img;
-        if (tex.Header.Type == TexFile.Attribute.TextureType2DArray)
+        ReadOnlySpan<byte> source = tex.TextureBuffer;
+        if (tex.Header.Type is TexFile.Attribute.TextureType2DArray or TexFile.Attribute.TextureTypeCube)
         {
-            // workaround due to ffxiv texture array weirdness
-            var texSlice = tex.SliceSpan(mipLevel, arrayLevel, out var sliceSize, out var sliceWidth,
-                                         out var sliceHeight);
-            meta.Width = sliceWidth;
-            meta.Height = sliceHeight;
-            meta.ArraySize = 1;
-            meta.MipLevels = 1;
-
-            si = ScratchImage.Initialize(meta);
-            unsafe
-            {
-                fixed (byte* data = si.Pixels)
-                {
-                    var span = new Span<byte>(data, si.Pixels.Length);
-                    texSlice.CopyTo(span);
-                }
-            }
-
-            si.GetRGBA(out var rgba);
-            img = rgba.GetImage(0, 0, 0);
-        }
-        else if (tex.Header.Type == TexFile.Attribute.TextureTypeCube)
-        {
-            var texSlice = tex.SliceSpan(mipLevel, arrayLevel, out var sliceSize, out var sliceWidth,
-                                         out var sliceHeight);
-            meta.Width = sliceWidth;
-            meta.Height = sliceHeight;
+            // Game arrays and cube maps store their slices in a different order than DirectXTex.
+            source = tex.SliceSpan(mipLevel, arrayLevel, out _, out var width, out var height);
+            meta.Width = width;
+            meta.Height = height;
             meta.ArraySize = 1;
             meta.MipLevels = 1;
             meta.MiscFlags = 0;
-
-            si = ScratchImage.Initialize(meta);
-            unsafe
-            {
-                fixed (byte* data = si.Pixels)
-                {
-                    var span = new Span<byte>(data, si.Pixels.Length);
-                    texSlice.CopyTo(span);
-                }
-            }
-
-            si.GetRGBA(out var rgba);
-            img = rgba.GetImage(0, 0, 0);
+            mipLevel = slice = 0;
         }
-        else
+
+        using var image = ScratchImage.Initialize(meta);
+        CopyPixels(image, source);
+        var result = image.GetRGBA(out var rgba);
+        using (rgba)
         {
-            si = ScratchImage.Initialize(meta);
-            unsafe
-            {
-                fixed (byte* data = si.Pixels)
-                {
-                    var span = new Span<byte>(data, si.Pixels.Length);
-                    tex.TextureBuffer.CopyTo(span);
-                }
-            }
-
-            si.GetRGBA(out var rgba);
-            img = rgba.GetImage(mipLevel, 0, slice);
+            result.ThrowIfError();
+            // OtterTex.Image only borrows a pointer into rgba. Copy before disposing it.
+            var img = rgba.GetImage(mipLevel, 0, slice);
+            if (img.Format != DXGIFormat.R8G8B8A8UNorm)
+                throw new InvalidDataException("Expected an RGBA texture.");
+            return new RgbaImage(img.Width, img.Height, img.Span.ToArray());
         }
-
-        return img;
     }
 
     public static byte[] GetRawRgbaData(TexFile tex, int arrayLevel, int mipLevel, int slice)
-    {
-        var img = GetTexData(tex, arrayLevel, mipLevel, slice);
-        if (img.Format != DXGIFormat.R8G8B8A8UNorm)
-            throw new ArgumentException("Image must be in RGBA format.", nameof(tex));
-
-        // assume RGBA
-        return img.Span.ToArray();
-    }
+        => GetTexData(tex, arrayLevel, mipLevel, slice).Pixels;
 
     // public static unsafe SkTexture ToTexture(this Image img, Vector2? resize = null)
     // {
@@ -216,52 +169,50 @@ public static class ImageUtils
 
     public static SkTexture ToTexture(this TextureResource resource, (int width, int height)? resize = null)
     {
-        var bitmap = resource.ToBitmap();
+        using var bitmap = resource.ToBitmap();
+        if (resize is not { } size)
+            return new SkTexture(bitmap);
 
-        if (resize != null)
-        {
-            bitmap = bitmap.Resize(new SKImageInfo(resize.Value.width, resize.Value.height, SKColorType.Rgba8888, SKAlphaType.Unpremul),
-                                   new SKSamplingOptions(SKCubicResampler.Mitchell));
-        }
-
-        return new SkTexture(bitmap);
+        using var resized = bitmap.Resize(
+            new SKImageInfo(size.width, size.height, SKColorType.Rgba8888, SKAlphaType.Unpremul),
+            new SKSamplingOptions(SKCubicResampler.Mitchell))
+            ?? throw new InvalidDataException("Could not resize texture.");
+        return new SkTexture(resized);
     }
 
-    public static unsafe SKBitmap ToBitmap(this TextureResource resource)
+    public static SKBitmap ToBitmap(this TextureResource resource)
     {
-        var meta = FromResource(resource);
-        var image = ScratchImage.Initialize(meta);
-        // copy data - ensure destination not too short
-        fixed (byte* data = image.Pixels)
+        using var image = ScratchImage.Initialize(FromResource(resource));
+        var pixels = image.Pixels;
+        if (resource.Data.Length > pixels.Length)
         {
-            var span = new Span<byte>(data, image.Pixels.Length);
-            if (resource.Data.Length > span.Length)
+            Global.Logger.LogDebug("Data too large for scratch image. {Length} > {Length2} " +
+                                   "{Width}x{Height} {Format}\nTrimmed to fit.",
+                                   resource.Data.Length, pixels.Length, resource.Width,
+                                   resource.Height, resource.Format);
+        }
+        CopyPixels(image, resource.Data.AsSpan(0, Math.Min(resource.Data.Length, pixels.Length)));
+
+        var result = image.GetRGBA(out var rgba);
+        using (rgba)
+        {
+            result.ThrowIfError();
+            var img = rgba.GetImage(0, 0, 0);
+            if (img.Format != DXGIFormat.R8G8B8A8UNorm)
+                throw new ArgumentException("Image must be in RGBA format.", nameof(resource));
+
+            var bitmap = new SKBitmap(img.Width, img.Height, SKColorType.Rgba8888, SKAlphaType.Unpremul);
+            try
             {
-                resource.Data[..span.Length].CopyTo(span);
-                Global.Logger.LogDebug("Data too large for scratch image. " +
-                                       "{Length} > {Length2} " +
-                                       "{Width}x{Height} {Format}\n" +
-                                       "Trimmed to fit.",
-                                       resource.Data.Length, span.Length, resource.Width,
-                                       resource.Height, resource.Format);
+                img.Span.CopyTo(bitmap.GetPixelSpan());
+                return bitmap;
             }
-            else
+            catch
             {
-                resource.Data.CopyTo(span);
+                bitmap.Dispose();
+                throw;
             }
         }
-
-        image.GetRGBA(out var rgba);
-        var img = rgba.GetImage(0, 0, 0);
-        if (img.Format != DXGIFormat.R8G8B8A8UNorm)
-            throw new ArgumentException("Image must be in RGBA format.", nameof(resource));
-        
-        var bitmap = new SKBitmap(img.Width, img.Height, SKColorType.Rgba8888, SKAlphaType.Unpremul);
-        var pixels = bitmap.GetPixels();
-        var destinationSpan = new Span<byte>((void*)pixels, img.Width * img.Height * 4);
-        img.Span.CopyTo(destinationSpan);
-        
-        return bitmap;
     }
 
     public static TexMeta FromResource(TextureResource resource)

@@ -72,6 +72,7 @@ public sealed partial class AnimationLibraryService : IService, IDisposable
     private readonly AnimationVfxAssetExporter vfxAssetExporter;
     private readonly PenumbraAnimationModService customMods;
     private readonly SemaphoreSlim operationGate = new(1, 1);
+    internal CharacterExportSequence CharacterExports { get; }
     private readonly CancellationTokenSource disposeToken = new();
     private readonly object stateLock = new();
 
@@ -105,6 +106,7 @@ public sealed partial class AnimationLibraryService : IService, IDisposable
         this.propAssetExporter = propAssetExporter;
         this.vfxAssetExporter = vfxAssetExporter;
         this.customMods = customMods;
+        CharacterExports = new CharacterExportSequence(operationGate);
 
         Directory.CreateDirectory(LibraryRoot);
         Directory.CreateDirectory(RequestsDirectory);
@@ -448,7 +450,13 @@ public sealed partial class AnimationLibraryService : IService, IDisposable
 
     private void OnFrameworkUpdate(IFramework _)
     {
-        if (disposed || IsServingRequest || DateTime.UtcNow < nextQueueScanUtc)
+        if (disposed || !CharacterExports.Current.IsCompleted)
+            return;
+
+        if (!IsPreparing && CharacterExports.TryTakeCompletedRig(out var rig))
+            StartPrepareLibrary(rig.Race, rig.Face);
+
+        if (IsServingRequest || DateTime.UtcNow < nextQueueScanUtc)
         {
             return;
         }
@@ -2109,8 +2117,8 @@ public sealed partial class AnimationLibraryService : IService, IDisposable
         // Dispose is called on Dalamud's framework thread. Blocking here can
         // deadlock a queued RunOnFrameworkThread sample, and disposing the gate
         // early lets a worker later call Release() on a disposed semaphore.
-        // Keep the tiny primitives alive until both workers have actually left.
-        _ = Task.WhenAll(prepareTask, requestTask).ContinueWith(
+        // The character worker also holds this gate through Blender completion.
+        _ = Task.WhenAll(prepareTask, requestTask, CharacterExports.Current).ContinueWith(
             _ =>
             {
                 preparation?.Dispose();

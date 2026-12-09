@@ -171,13 +171,11 @@ public sealed class QuickBlendExportService : IService, IDisposable
             var outputBaseName = $"XivBlend-{safeName}-{timestamp}";
             var outputDirectory = ReserveUniqueOutputDirectory(configuration.ExportDirectory, outputBaseName);
 
-            // The shared library is independent of the character file and may finish later.
-            if (!animations.IsPreparing)
-                animations.StartPrepareLibrary(raceCode, faceSkeleton);
-
-            exportTask = Task.Run(
+            // Never run character texture conversion alongside emote props or icons.
+            Status = "Waiting for the current animation operation to finish...";
+            exportTask = animations.CharacterExports.Start(
                 () => ExportCapturedCharacter(characterInfo, snapshot, exportConfig, outputDirectory, safeName),
-                exportCancellationToken);
+                raceCode, faceSkeleton, exportCancellationToken);
             return true;
         }
         catch (Exception exception)
@@ -357,7 +355,7 @@ public sealed class QuickBlendExportService : IService, IDisposable
         return null;
     }
 
-    private void ExportCapturedCharacter(
+    private bool ExportCapturedCharacter(
         Models.Layout.ParsedCharacterInfo characterInfo,
         SnapshotManifest snapshot,
         Configuration.ExportConfiguration exportConfig,
@@ -427,16 +425,20 @@ public sealed class QuickBlendExportService : IService, IDisposable
                     UseShellExecute = true,
                 });
             }
+
+            return true;
         }
         catch (OperationCanceledException)
         {
             Status = "Export cancelled.";
+            return false;
         }
         catch (Exception exception)
         {
             LastError = exception.Message;
             Status = "Export failed. The intermediate glTF may still be available in the export folder.";
             log.LogError(exception, "XivBlend export failed");
+            return false;
         }
     }
 

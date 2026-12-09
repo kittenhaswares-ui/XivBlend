@@ -11,6 +11,7 @@
     <!-- Exercise the production batch logic without loading the game runtime. -->
     <Compile Include="../Meddle.Plugin/Models/AnimationLibraryModels.cs" Link="AnimationLibraryModels.cs" />
     <Compile Include="../Meddle.Plugin/Services/PlayerEmoteBatch.cs" Link="PlayerEmoteBatch.cs" />
+    <Compile Include="../Meddle.Plugin/Services/CharacterExportSequence.cs" Link="CharacterExportSequence.cs" />
     <Compile Include="../Meddle.Plugin/Services/EmoteEmotion.cs" Link="EmoteEmotion.cs" />
   </ItemGroup>
 </Project>
